@@ -13,7 +13,7 @@
   "description": "",
   "main": "./out/extension.js",
   "scripts": {
-    "test": "npm run build && node tests/goose-ui-smoke.test.cjs && node tests/goose-ui-states.test.cjs && node tests/apply-code-fix.test.cjs && node tests/goose-cache.test.cjs && node tests/goose-sanitization.test.cjs && node tests/goose-concurrency.test.cjs && node tests/goose-webview-security.test.cjs",
+    "test": "npm run build && node tests/multi-provider-ai.test.cjs && node tests/configure-provider.test.cjs && node tests/goose-ui-smoke.test.cjs && node tests/goose-ui-states.test.cjs && node tests/apply-code-fix.test.cjs && node tests/goose-cache.test.cjs && node tests/goose-sanitization.test.cjs && node tests/goose-concurrency.test.cjs && node tests/goose-webview-security.test.cjs",
     "build": "tsc -p ./",
     "watch": "tsc -p ./ --watch",
     "compile": "tsc -p ./",
@@ -38,7 +38,8 @@
     "onCommand:vulnerability-scanner.scan",
     "onCommand:vulnerability-scanner.showLogs",
     "onCommand:trident.openApiKeySettings",
-    "onCommand:trident.addAiInsights"
+    "onCommand:trident.addAiInsights",
+    "onCommand:trident.configureAIProvider"
   ],
   "contributes": {
     "views": {
@@ -52,6 +53,29 @@
     "configuration": {
       "title": "Trident Goose",
       "properties": {
+        "trident.ai.provider": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "openai",
+            "copilot",
+            "goose"
+          ],
+          "description": "Active AI provider for vulnerability analysis. Must be configured before analysis runs.",
+          "scope": "window"
+        },
+        "trident.claude.model": {
+          "type": "string",
+          "default": "claude-opus-4-8",
+          "description": "Claude model ID. Update here when your configured model is deprecated.",
+          "scope": "window"
+        },
+        "trident.openai.model": {
+          "type": "string",
+          "default": "gpt-4o",
+          "description": "OpenAI model ID. Update here when your configured model is deprecated.",
+          "scope": "window"
+        },
         "trident.goose.enabled": {
           "type": "boolean",
           "default": true,
@@ -133,6 +157,10 @@
       {
         "command": "trident.addAiInsights",
         "title": "Trident | Add AI Insights"
+      },
+      {
+        "command": "trident.configureAIProvider",
+        "title": "Trident: Configure AI Provider"
       }
     ]
   },

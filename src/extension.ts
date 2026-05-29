@@ -9,6 +9,9 @@ import { sanitizeId, sanitizePackageName, sanitizeVersion } from './goose/securi
 import { JsonSchemaValidator } from './goose/validator';
 import { GooseCache, computeContextHash } from './goose/cache';
 import { ConcurrencyLimiter } from './goose/concurrency';
+import { configureProvider } from './models/configureProvider';
+import { analyzeWithProvider, createProvider } from './models/providers/factory';
+import { ProviderType } from './models/providers/types';
 import { 
     ACCESSIBILITY_CSS,
     ACCESSIBILITY_JS
@@ -130,7 +133,18 @@ export function activate(context: vscode.ExtensionContext) {
         openApiKeySettings(context);
     });
 
-    context.subscriptions.push(scanCommand, openWebviewCommand, showLogsCommand, apiKeySettingsCommand, addAiInsightsCommand);
+    const configureAiProviderCommand = vscode.commands.registerCommand('trident.configureAIProvider', () => {
+        void configureProvider(context);
+    });
+
+    context.subscriptions.push(
+        scanCommand,
+        openWebviewCommand,
+        showLogsCommand,
+        apiKeySettingsCommand,
+        addAiInsightsCommand,
+        configureAiProviderCommand
+    );
 }
 
 let lastAuditPayload: unknown = null;
@@ -449,9 +463,6 @@ const EXEC_MAX_BUFFER = 50 * 1024 * 1024;
 async function runNpmAudit(panel: vscode.WebviewPanel, projectRoot: string): Promise<void> {
     panel.webview.html = getWebviewContent(panel.webview);
 
-    gooseCache.clearAll();
-    savePersistentGooseCache();
-
     await new Promise<void>((resolve) => {
         const timeout = setTimeout(resolve, 3000);
         const disposable = panel.webview.onDidReceiveMessage((msg: { command?: string }) => {
@@ -653,7 +664,7 @@ async function ensureGooseConsent(): Promise<boolean> {
     if (consent === 'enabled') return true;
     if (consent === 'disabled') return false;
     const choice = await vscode.window.showInformationMessage(
-        'Enable Goose AI analysis for vulnerability explanations?',
+        'Enable AI vulnerability analysis for vulnerability explanations?',
         'Enable',
         'Not now'
     );
@@ -694,7 +705,7 @@ function findLastJsonObjectSpan(input: string): { start: number; end: number } |
             escape = false;
             continue;
         }
-        if (ch === '\\\\') {
+        if (ch === '\\') {
             escape = true;
             continue;
         }
@@ -926,11 +937,13 @@ export function countOccurrences(haystack: string, needle: string): number {
 }
 
 function cancelGooseAnalysis(vulnId: string) {
-    const controller = gooseAbortControllers.get(vulnId);
+    let key = vulnId;
+    try { key = sanitizeId(String(vulnId)); } catch { /* keep raw */ }
+    const controller = gooseAbortControllers.get(key);
     if (!controller) return;
     controller.abort();
-    gooseAbortControllers.delete(vulnId);
-    sendToWebview({ type: 'gooseInsightError', vulnId, error: 'AI analysis canceled' });
+    gooseAbortControllers.delete(key);
+    sendToWebview({ type: 'gooseInsightError', vulnId: key, error: 'AI analysis canceled' });
 }
 
 export async function onVulnSelected(vuln: VulnerabilitySelection) {
@@ -941,32 +954,37 @@ export async function onVulnSelected(vuln: VulnerabilitySelection) {
     gooseLimiter.setMaxConcurrency(config.maxConcurrency);
     gooseMetrics.totalRequests += 1;
     const requestStart = Date.now();
-    if (!config.enabled) {
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: sanitizeId(String(vuln.id || `${vuln.packageName || 'pkg'}:${vuln.version || 'unknown'}:${vuln.title || 'vuln'}`)),
-            error: 'AI analysis disabled by configuration.'
-        });
-        logGoose('AI analysis skipped: disabled by configuration.');
-        logGooseMetrics(0);
-        return;
-    }
-
-    const hasApiKey = extensionContext?.globalState.get<boolean>('trident.hasApiKey') === true;
-    if (!hasApiKey) {
-        let vulnIdForMsg = 'unknown';
-        try { vulnIdForMsg = sanitizeId(String(vuln.id || `${vuln.packageName || 'pkg'}:${vuln.version || 'unknown'}:${vuln.title || 'vuln'}`)); } catch { /* use unknown */ }
-        sendToWebview({ type: 'gooseInsightError', vulnId: vulnIdForMsg, error: 'NO_API_KEY' });
-        logGoose('AI analysis skipped: no API key configured.');
-        logGooseMetrics(0);
-        return;
-    }
 
     let vulnIdForStatus = 'unknown';
     try { vulnIdForStatus = sanitizeId(String(vuln.id || `${vuln.packageName || 'pkg'}:${vuln.version || 'unknown'}:${vuln.title || 'vuln'}`)); } catch { /* use unknown */ }
     const sendStatus = (status: string) => sendToWebview({ type: 'gooseInsight', vulnId: vulnIdForStatus, data: { pending: true, status } });
-    sendStatus('Checking Goose consent...');
-    logGoose('Checking Goose consent...');
+    const providerSetting = vscode.workspace.getConfiguration('trident').get<string>('ai.provider');
+    const providerTypeRaw = (providerSetting || '').trim();
+    const providerType = (providerTypeRaw === 'claude' || providerTypeRaw === 'openai' || providerTypeRaw === 'copilot' || providerTypeRaw === 'goose')
+        ? (providerTypeRaw as ProviderType)
+        : null;
+
+    if (!providerType) {
+        sendToWebview({
+            type: 'gooseInsightError',
+            vulnId: vulnIdForStatus,
+            error: 'No AI provider configured. Configure one to enable AI insights.'
+        });
+        vscode.window.showInformationMessage(
+            'No AI provider configured. Configure one to enable AI insights.',
+            'Configure'
+        ).then(choice => {
+            if (choice === 'Configure') {
+                void vscode.commands.executeCommand('trident.configureAIProvider');
+            }
+        });
+        logGoose('AI analysis skipped: no provider configured.');
+        logGooseMetrics(0);
+        return;
+    }
+
+    sendStatus('Checking AI consent...');
+    logGoose('Checking AI consent...');
     const consentOk = await ensureGooseConsent();
     if (!consentOk) {
         sendToWebview({
@@ -975,20 +993,6 @@ export async function onVulnSelected(vuln: VulnerabilitySelection) {
             error: 'AI analysis disabled. Enable in settings or consent prompt.'
         });
         logGoose('AI analysis skipped: user declined consent.');
-        logGooseMetrics(0);
-        return;
-    }
-
-    sendStatus('Checking Goose CLI availability...');
-    logGoose('Checking Goose CLI availability...');
-    const gooseReady = await ensureGooseAvailable();
-    if (!gooseReady) {
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: vulnIdForStatus,
-            error: 'Goose CLI not found. Install Goose and ensure it is on PATH.'
-        });
-        vscode.window.showWarningMessage('Goose CLI not found. Install Goose and ensure it is on PATH.');
         logGooseMetrics(0);
         return;
     }
@@ -1054,132 +1058,31 @@ export async function onVulnSelected(vuln: VulnerabilitySelection) {
 
         console.log(`📋 Context built with ${Object.keys(context).length} security-validated fields`);
 
-        const recipeVersion = getRecipeVersion(config.recipePath);
-        const contextHash = computeContextHash(context);
-        const cached = gooseCache.get(sanitizedVulnId, contextHash, recipeVersion);
-        if (cached) {
-            gooseMetrics.cacheHits += 1;
-            sendToWebview({ type: 'gooseInsight', vulnId: sanitizedVulnId, data: cached });
-            console.log(`✅ Serving validated cached analysis for ${sanitizedPkgName}@${sanitizedVersion}`);
-            logGooseMetrics(0);
-            recordGooseEvent({ type: 'cache_hit', vulnId: sanitizedVulnId });
-            return;
+        if (!extensionContext) {
+            throw new Error('Extension context not initialized');
         }
 
-        sendStatus('Building enhanced vulnerability context...');
-        // Notify webview that analysis is pending
-        sendToWebview({ type: 'gooseInsight', vulnId: sanitizedVulnId, data: { pending: true, status: 'Executing Goose...' } });
+        sendStatus('Validating AI provider configuration...');
+        const provider = createProvider(providerType, extensionContext);
+        await provider.validateConfig();
 
-        // ===== PHASE 3: SECURE AI EXECUTION =====
-        const resolvedRecipe = resolveRecipePathForExtension(config.recipePath, projectRoot || process.cwd());
-        logGoose(`Executing Goose: recipe=${resolvedRecipe} timeout=${config.timeoutMs}ms`);
-        console.log('🤖 Executing secure AI analysis with enterprise validation...');
-        
-        // SECURITY: Use secure Goose execution with comprehensive validation
+        sendStatus('Generating AI analysis...');
         const abortController = new AbortController();
         gooseAbortControllers.set(sanitizedVulnId, abortController);
-        const rawInsight = await gooseLimiter.run(async () => {
-            if (abortController.signal.aborted) {
-                throw new Error('Goose execution canceled');
-            }
-            return await runSecureGooseWithRetry(
-                context,
-                projectRoot || process.cwd(),
-                config.recipePath,
-                abortController.signal,
-                config.maxRetries,
-                config.timeoutMs
-            );
-        });
+        const modelInsight = await analyzeWithProvider(provider, context, abortController.signal);
         gooseAbortControllers.delete(sanitizedVulnId);
-        const executionTimeMs = Date.now() - requestStart;
-        
-        // ===== PHASE 4: OUTPUT VALIDATION & ENTERPRISE FORMATTING =====
-        console.log('🛡️ Validating AI output against enterprise security standards...');
-        
-        // SECURITY: Validate AI output before caching
-        const validator = new JsonSchemaValidator();
-        let parsedInsight: unknown = rawInsight;
-        if (typeof rawInsight === 'string') {
-            try {
-                parsedInsight = parseGooseOutput(rawInsight);
-            } catch (err) {
-                logGooseParseFailure(rawInsight, err);
-                const errMsg = err instanceof Error ? err.message : String(err);
-                throw new Error(errMsg);
-            }
-        }
-        const obj = isRecord(parsedInsight) ? parsedInsight : null;
-        let validatedInsight: unknown;
-        let enterpriseInsight: Record<string, unknown>;
-        if (obj && obj.analysis !== undefined) {
-            validatedInsight = validator.validate(obj.analysis);
-            enterpriseInsight = {
-                ...obj,
-                analysis: validatedInsight
-            };
-        } else {
-            validatedInsight = validator.validate(parsedInsight);
-            enterpriseInsight = isRecord(validatedInsight) ? { ...validatedInsight } : { analysis: validatedInsight };
-        }
 
-        const analysisRef = isRecord(enterpriseInsight.analysis) ? enterpriseInsight.analysis : enterpriseInsight;
-        const priorityScore = typeof analysisRef.priorityScore === 'number' ? analysisRef.priorityScore : undefined;
-        const recommendedActionsCount = Array.isArray(analysisRef.recommendedActions) ? analysisRef.recommendedActions.length : 0;
-        enterpriseInsight.accessibility = enterpriseInsight.accessibility || {
-            ariaLabel: `Security analysis for ${sanitizedPkgName} vulnerability`,
-            colorBlindFriendly: {
-                priorityPattern: priorityScore !== undefined ?
-                    `Priority level ${priorityScore} out of 5` :
-                    'Priority assessment available',
-            },
-            keyboardHints: [
-                'Use Tab to navigate between actions',
-                'Press Enter to activate buttons',
-                'Use arrow keys within action lists'
-            ],
-            screenReaderContent: {
-                summary: `${sanitizedPkgName} vulnerability analysis complete with ${recommendedActionsCount} recommended actions`,
-                priorityAnnouncement: priorityScore !== undefined ?
-                    `Priority score ${priorityScore} out of 5` :
-                    'Priority being calculated'
-            }
-        };
-        enterpriseInsight.metadata = enterpriseInsight.metadata || {
-            securityValidated: true,
-            accessibilityCompliant: true,
-            processingTimestamp: new Date().toISOString(),
-            validationVersion: '1.0',
-            complianceLevel: 'Enterprise Ready',
-            recipeVersion: recipeVersion,
-            vulnId: sanitizedVulnId,
-            packageInfo: `${sanitizedPkgName}@${sanitizedVersion}`,
-            analysisTimestamp: new Date().toISOString(),
-            processingTime: '< 100ms', // Updated in real implementation
-            webviewReady: true,
-            htmlSafe: true,
-            accessibilityTested: true
-        };
-        
-        // ===== PHASE 5: SECURE CACHING & DELIVERY =====
-        gooseCache.set(sanitizedVulnId, enterpriseInsight, contextHash, recipeVersion);
+        const executionTimeMs = Date.now() - requestStart;
         gooseMetrics.totalTimeMs += executionTimeMs;
-        sendToWebview({ type: 'gooseInsight', vulnId: sanitizedVulnId, data: enterpriseInsight });
+        sendToWebview({ type: 'gooseInsight', vulnId: sanitizedVulnId, data: modelInsight });
         logGooseMetrics(executionTimeMs);
-        recordGooseEvent({ type: 'success', vulnId: sanitizedVulnId, executionTimeMs });
-        savePersistentGooseCache();
-        
-        // Enhanced security audit log with accessibility status
-        console.log(`✅ Enterprise AI analysis completed for ${sanitizedPkgName}@${sanitizedVersion}`);
-        console.log(`📊 Analysis includes: ${recommendedActionsCount} actions, priority ${priorityScore ?? 'TBD'}/5`);
-        console.log(`🔒 Security validation: PASSED | Accessibility: WCAG 2.1 AA | Format: Enterprise JSON`);
-        console.log(`♿ Accessibility features: Screen reader support, keyboard navigation, color-blind friendly design`);
+        recordGooseEvent({ type: 'success', vulnId: sanitizedVulnId, provider: providerType, executionTimeMs });
         
     } catch (err) {
         console.error('❌ Secure Goose execution failed:', err);
         gooseAbortControllers.delete(sanitizedVulnId);
         const classified = classifyGooseError(err);
-        logGoose(`Goose error (${classified.type}): ${classified.message}`);
+        logGoose(`AI provider error (${classified.type}): ${classified.message}`);
         gooseMetrics.errors += 1;
         logGooseMetrics(0);
         recordGooseEvent({ type: 'error', vulnId: sanitizedVulnId, errorType: classified.type });
@@ -2685,7 +2588,7 @@ function getWebviewContent(webview: vscode.Webview): string {
           
           if (!analysis) return '';
           
-          let html = '<div class="ai-section" role="region" aria-label="' + (accessibility.ariaLabel || 'AI Security Analysis') + '" tabindex="0">';
+          let html = '<div class="ai-section" role="region" aria-label="' + escapeHtml(accessibility.ariaLabel || 'AI Security Analysis') + '" tabindex="0">';
           
           // AI Header with transparency indicators
           html += '<div class="ai-header">';
@@ -2716,7 +2619,6 @@ function getWebviewContent(webview: vscode.Webview): string {
             html += '<span class="priority-max">/5</span>';
             html += '<div class="priority-pattern"></div>'; // CSS will add visual pattern
             html += '</div>';
-            html += '<div class="priority-reason">' + escapeHtml(analysis.priorityReason || '') + '</div>';
             html += '</div>';
             html += renderExplainability();
           }
@@ -2726,14 +2628,6 @@ function getWebviewContent(webview: vscode.Webview): string {
             html += '<div class="explanation-section">';
             html += '<h3>What this means</h3>';
             html += '<p class="human-explanation">' + escapeHtml(analysis.humanExplanation) + '</p>';
-            html += '</div>';
-          }
-          
-          // Project-specific impact
-          if (analysis.impactOnUsers) {
-            html += '<div class="impact-section">';
-            html += '<h3>Impact on your project</h3>';
-            html += '<p class="impact-description">' + escapeHtml(analysis.impactOnUsers) + '</p>';
             html += '</div>';
           }
           
@@ -2912,20 +2806,24 @@ function getWebviewContent(webview: vscode.Webview): string {
         function normalizeAnalysis(raw) {
           if (!raw || typeof raw !== 'object') return null;
           const asString = (v) => (typeof v === 'string' ? v : '');
-          const asNumber = (v) => (typeof v === 'number' ? v : null);
           const asArray = (v) => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
+          const priorityToScore = (p) => {
+            if (p === 'high') return 4;
+            if (p === 'medium') return 3;
+            if (p === 'low') return 2;
+            return null;
+          };
           const normalized = {
             title: asString(raw.title),
-            humanExplanation: asString(raw.humanExplanation),
-            impactOnUsers: asString(raw.impactOnUsers),
-            priorityScore: asNumber(raw.priorityScore),
-            priorityReason: asString(raw.priorityReason),
+            humanExplanation: asString(raw.humanExplanation) || asString(raw.explanation),
+            summary: asString(raw.devFacingSummary) || asString(raw.summary),
+            devFacingSummary: asString(raw.devFacingSummary) || asString(raw.summary),
+            priorityScore: priorityToScore(raw.priority),
+            priorityLabel: asString(raw.priority),
             recommendedActions: asArray(raw.recommendedActions),
-            fixStyle: asString(raw.fixStyle),
-            devFacingSummary: asString(raw.devFacingSummary),
-            codeFix: raw.codeFix
+            codeFix: raw.codeFix && typeof raw.codeFix === 'object' ? raw.codeFix : undefined
           };
-          const requiredMissing = !normalized.humanExplanation || !normalized.impactOnUsers || !normalized.priorityReason;
+          const requiredMissing = !normalized.humanExplanation;
           normalized.incomplete = requiredMissing;
           return normalized;
         }

@@ -43,7 +43,15 @@ const child_process_1 = require("child_process");
 const security_1 = require("./security");
 const execAsync = (0, util_1.promisify)(child_process_1.exec);
 const readFileAsync = (0, util_1.promisify)(fs.readFile);
-const existsAsync = (0, util_1.promisify)(fs.exists);
+async function existsAsync(filePath) {
+    try {
+        await fs.promises.access(filePath, fs.constants.F_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 const fileUseCache = new Map();
 const snippetCache = new Map();
 const MAX_CACHE_ENTRIES = 200;

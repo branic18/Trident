@@ -6,7 +6,14 @@ import { isPathWithinRoot } from './security';
 
 const execAsync = promisify(exec);
 const readFileAsync = promisify(fs.readFile);
-const existsAsync = promisify(fs.exists);
+async function existsAsync(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const fileUseCache = new Map<string, string[]>();
 const snippetCache = new Map<string, { filePath: string; startLine: number; endLine: number; before: string } | undefined>();
 const MAX_CACHE_ENTRIES = 200;

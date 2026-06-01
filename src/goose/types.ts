@@ -10,6 +10,16 @@ export type VulnContext = {
   packageName: string;
   version: string;
   npmSeverity: "low" | "moderate" | "high" | "critical";
+  isDirectDependency?: boolean;
+  dependencyDepth?: number | null;
+  publicExploitSignal?: {
+    hasPublicPoC: boolean;
+    evidence: string[];
+  };
+  securityBoundary?: {
+    kind: "dev-only" | "prod-exposed" | "unknown";
+    evidence?: string;
+  };
   cvss: {
     score: number | null;
     vectorString: string | null;

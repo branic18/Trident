@@ -25,6 +25,14 @@ function buildPrompt(context: VulnContext): string {
   const fixText = `${context.fixAvailable?.type ?? 'none'} (${fixName}@${fixVersion})`;
 
   const usedInFiles = context.usedInFiles?.length ? context.usedInFiles.join(', ') : 'none';
+  const dependencyDepth = context.dependencyDepth ?? 'unknown';
+  const directDependency = context.isDirectDependency === true ? 'yes' : context.isDirectDependency === false ? 'no' : 'unknown';
+  const exploitSignal = context.publicExploitSignal?.hasPublicPoC
+    ? `detected (${context.publicExploitSignal.evidence.join('; ')})`
+    : 'not detected';
+  const securityBoundary = context.securityBoundary
+    ? `${context.securityBoundary.kind}${context.securityBoundary.evidence ? ` (${context.securityBoundary.evidence})` : ''}`
+    : 'unknown';
   const codeSnippetText = context.codeSnippet?.before
     ? `Code snippet:\n${context.codeSnippet.before}`
     : '';
@@ -39,6 +47,10 @@ function buildPrompt(context: VulnContext): string {
     `Advisory: ${advisorySummary}`,
     `Fix available: ${fixText}`,
     `Used in files: ${usedInFiles}`,
+    `Dependency depth: ${dependencyDepth}`,
+    `Direct dependency: ${directDependency}`,
+    `Public exploit / PoC signal: ${exploitSignal}`,
+    `Security boundary: ${securityBoundary}`,
     codeSnippetText ? codeSnippetText : '',
     '',
     'Respond with a JSON object only - no markdown, no surrounding text:',
@@ -94,6 +106,16 @@ function extractAnthropicText(body: unknown): string {
   return parts.join('');
 }
 
+function extractProbeText(body: unknown): string {
+  const text = extractAnthropicText(body);
+  if (text.trim()) return text;
+  if (!body || typeof body !== 'object') return '';
+  const obj = body as { output_text?: unknown; text?: unknown };
+  if (typeof obj.output_text === 'string') return obj.output_text;
+  if (typeof obj.text === 'string') return obj.text;
+  return '';
+}
+
 export class ClaudeProvider implements AIProvider {
   public readonly type = 'claude' as const;
 
@@ -103,6 +125,41 @@ export class ClaudeProvider implements AIProvider {
     const key = await this.secrets.get(CLAUDE_API_KEY_SECRET);
     if (!key || !key.trim()) {
       throw new Error('Claude API key not configured');
+    }
+  }
+
+  public async probeConnection(): Promise<void> {
+    const apiKey = await this.secrets.get(CLAUDE_API_KEY_SECRET);
+    if (!apiKey || !apiKey.trim()) {
+      throw new Error('Claude API key not configured');
+    }
+
+    const model = getClaudeModelFromSettings();
+    const res = await httpPostJson({
+      url: CLAUDE_API_URL,
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      },
+      body: {
+        model,
+        max_tokens: 32,
+        temperature: 0,
+        messages: [
+          { role: 'user', content: 'Reply with exactly the word OK.' },
+        ],
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(res.bodyText);
+    }
+
+    const bodyJson = JSON.parse(res.bodyText);
+    const text = extractProbeText(bodyJson);
+    if (!text || !/ok/i.test(text)) {
+      throw new Error('Claude probe did not return an expected response');
     }
   }
 

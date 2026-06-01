@@ -14,13 +14,29 @@ export function abortSignalToCancellationToken(signal: AbortSignal): vscode.Canc
 }
 
 function assertCopilotLmApiAvailable(): void {
-  // Feature-detect vscode.lm and selectChatModels, but avoid compile-time "always true" checks.
   const maybeLm = (vscode as unknown as { lm?: unknown }).lm as
     | { selectChatModels?: unknown }
     | undefined;
   if (!maybeLm || typeof (maybeLm as { selectChatModels?: unknown }).selectChatModels !== 'function') {
     throw new Error(COPILOT_NOT_AVAILABLE_ERROR);
   }
+}
+
+function getPreferredFamily(): string {
+  return (
+    vscode.workspace.getConfiguration('trident').get<string>('copilot.modelFamily')?.trim() ||
+    'gpt-4o-mini'
+  );
+}
+
+async function selectPreferredModel(): Promise<vscode.LanguageModelChat | null> {
+  const family = getPreferredFamily();
+  // Try the user-configured or default family first
+  const preferred = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
+  if (preferred?.length) return preferred[0];
+  // Fall back to any available Copilot model
+  const fallback = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+  return fallback?.length ? fallback[0] : null;
 }
 
 function buildPrompt(context: VulnContext): string {
@@ -32,6 +48,14 @@ function buildPrompt(context: VulnContext): string {
       : context.fixAvailable.name ?? 'unknown';
   const fixLine = `${context.fixAvailable.type} (${fixName})`;
   const usedIn = context.usedInFiles.length ? context.usedInFiles.join(', ') : 'none';
+  const dependencyDepth = context.dependencyDepth ?? 'unknown';
+  const directDependency = context.isDirectDependency === true ? 'yes' : context.isDirectDependency === false ? 'no' : 'unknown';
+  const exploitSignal = context.publicExploitSignal?.hasPublicPoC
+    ? `detected (${context.publicExploitSignal.evidence.join('; ')})`
+    : 'not detected';
+  const securityBoundary = context.securityBoundary
+    ? `${context.securityBoundary.kind}${context.securityBoundary.evidence ? ` (${context.securityBoundary.evidence})` : ''}`
+    : 'unknown';
 
   const cvssScore = context.cvss.score;
   const cvssVector = context.cvss.vectorString;
@@ -46,6 +70,10 @@ function buildPrompt(context: VulnContext): string {
     `Advisory: ${advisorySummary}`,
     `Fix available: ${fixLine}`,
     `Used in files: ${usedIn}`,
+    `Dependency depth: ${dependencyDepth}`,
+    `Direct dependency: ${directDependency}`,
+    `Public exploit / PoC signal: ${exploitSignal}`,
+    `Security boundary: ${securityBoundary}`,
   ];
 
   if (context.codeSnippet) {
@@ -72,7 +100,6 @@ function parseJsonObject(text: string): unknown {
   try {
     return JSON.parse(trimmed) as unknown;
   } catch {
-    // Defensive fallback: attempt to salvage a JSON object if the model emitted extra text.
     const start = trimmed.indexOf('{');
     const end = trimmed.lastIndexOf('}');
     if (start >= 0 && end > start) {
@@ -88,21 +115,45 @@ export class CopilotProvider implements AIProvider {
 
   async validateConfig(): Promise<void> {
     assertCopilotLmApiAvailable();
-    const models = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-    if (models.length === 0) {
+    const model = await selectPreferredModel();
+    if (!model) {
       throw new Error(COPILOT_NOT_AVAILABLE_ERROR);
+    }
+  }
+
+  async probeConnection(): Promise<void> {
+    assertCopilotLmApiAvailable();
+    const model = await selectPreferredModel();
+    if (!model) {
+      throw new Error(COPILOT_NOT_AVAILABLE_ERROR);
+    }
+    const source = new vscode.CancellationTokenSource();
+    try {
+      const messages: vscode.LanguageModelChatMessage[] = [
+        vscode.LanguageModelChatMessage.User('Reply with exactly the word OK. No other text.'),
+      ];
+      const response = await model.sendRequest(messages, {}, source.token);
+      let raw = '';
+      for await (const fragment of response.text) {
+        raw += fragment;
+        if (raw.length > 200) break;
+      }
+      if (!raw.trim()) {
+        throw new Error('Copilot probe returned empty response');
+      }
+    } finally {
+      source.dispose();
     }
   }
 
   async analyze(context: VulnContext, signal: AbortSignal): Promise<ModelInsight> {
     assertCopilotLmApiAvailable();
 
-    const models = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-    if (models.length === 0) {
+    const model = await selectPreferredModel();
+    if (!model) {
       throw new Error(COPILOT_NOT_AVAILABLE_ERROR);
     }
 
-    const model = models[0];
     const token = abortSignalToCancellationToken(signal);
 
     const messages: vscode.LanguageModelChatMessage[] = [
@@ -122,6 +173,6 @@ export class CopilotProvider implements AIProvider {
   }
 
   getCacheKey(): string {
-    return 'copilot';
+    return `copilot:${getPreferredFamily()}`;
   }
 }

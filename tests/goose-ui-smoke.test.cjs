@@ -38,13 +38,13 @@ function run() {
   assert.ok(html.includes('Suggested Code Fix'));
   assert.ok(html.includes('AI-generated'));
 
-  console.log('✅ Goose UI smoke test passed');
+  console.log('✅ AI UI smoke test passed');
 }
 
 try {
   run();
 } catch (err) {
-  console.error('❌ Goose UI smoke test failed');
+  console.error('❌ AI UI smoke test failed');
   console.error(err);
   process.exit(1);
 }

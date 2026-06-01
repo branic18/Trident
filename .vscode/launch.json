@@ -5,18 +5,22 @@
       "type": "extensionHost",
       "request": "launch",
       "name": "Run Extension",
-      "outFiles": [
-        "${workspaceFolder}/out/**/*.js"
-      ],
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "outFiles": ["${workspaceFolder}/out/**/*.js"],
+      "sourceMaps": true,
+      "smartStep": true,
+      "resolveSourceMapLocations": ["${workspaceFolder}/out/**"],
       "preLaunchTask": "npm: watch"
     },
     {
       "type": "extensionHost",
       "request": "launch",
       "name": "Run Extension (no watch)",
-      "outFiles": [
-        "${workspaceFolder}/out/**/*.js"
-      ]
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "outFiles": ["${workspaceFolder}/out/**/*.js"],
+      "sourceMaps": true,
+      "smartStep": true,
+      "resolveSourceMapLocations": ["${workspaceFolder}/out/**"]
     }
   ]
 }

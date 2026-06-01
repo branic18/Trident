@@ -46,7 +46,7 @@ function providerLabel(provider) {
         case 'copilot':
             return 'GitHub Copilot';
         case 'goose':
-            return 'Goose CLI';
+            return 'Goose CLI (disabled)';
         default: {
             const _exhaustive = provider;
             return String(_exhaustive);
@@ -101,19 +101,44 @@ async function promptAndStoreApiKey(context, provider) {
     await context.secrets.store(`trident.${provider}.apiKey`, key.trim());
     return true;
 }
+async function ensureApiKey(context, provider) {
+    const secretKey = `trident.${provider}.apiKey`;
+    const existingKey = (await context.secrets.get(secretKey))?.trim();
+    if (existingKey) {
+        const choice = await vscode.window.showQuickPick([
+            { label: 'Keep Existing API Key', description: 'Use the stored key and continue' },
+            { label: 'Update API Key', description: 'Replace the stored key' },
+        ], {
+            title: `${providerLabel(provider)} API Key`,
+            placeHolder: 'An API key is already stored',
+            ignoreFocusOut: true,
+        });
+        if (!choice)
+            return false;
+        if (choice.label === 'Update API Key') {
+            return promptAndStoreApiKey(context, provider);
+        }
+        return true;
+    }
+    return promptAndStoreApiKey(context, provider);
+}
+async function verifyProviderConnection(context, provider) {
+    const instance = (0, factory_1.createProvider)(provider, context);
+    await instance.validateConfig();
+    if (typeof instance.probeConnection === 'function') {
+        await instance.probeConnection();
+    }
+}
 async function configureProvider(context) {
     const cfg = vscode.workspace.getConfiguration('trident');
     const currentProvider = cfg.get('ai.provider') ?? undefined;
     const items = [
         { label: 'Claude', description: 'Anthropic', provider: 'claude' },
         { label: 'OpenAI', description: 'OpenAI API', provider: 'openai' },
-        { label: 'GitHub Copilot', description: 'Use Copilot chat backing model', provider: 'copilot' },
-        {
-            label: 'Goose CLI',
-            description: 'Run Goose locally',
-            detail: 'Uses the Goose CLI. Configure Goose settings under trident.goose.*',
-            provider: 'goose',
-        },
+        { label: 'GitHub Copilot', description: 'Requires GitHub Copilot extension installed and signed in', provider: 'copilot' },
+        // Goose is intentionally hidden from the user-facing provider picker for now.
+        // Re-enable only after we fix the stale-cache key, provider credential validation,
+        // and the provider-selection UX so Goose does not look "available" when it is not.
     ];
     const picked = await vscode.window.showQuickPick(items, {
         title: 'Configure AI Provider',
@@ -126,33 +151,46 @@ async function configureProvider(context) {
     try {
         if (provider === 'claude') {
             const currentModel = cfg.get('claude.model') ?? defaults_1.DEFAULT_MODELS.claude;
-            const model = await pickModel('Select Claude Model', currentModel, [currentModel, defaults_1.DEFAULT_MODELS.claude, 'claude-sonnet-4-0', 'claude-haiku-4-0']);
+            const model = await pickModel('Select Claude Model', currentModel, [currentModel, defaults_1.DEFAULT_MODELS.claude, 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001']);
             if (!model)
                 return;
-            const stored = await promptAndStoreApiKey(context, 'claude');
+            const stored = await ensureApiKey(context, 'claude');
             if (!stored)
                 return;
+            await verifyProviderConnection(context, 'claude');
             await updateWorkspaceSetting('claude.model', model);
             await updateWorkspaceSetting('ai.provider', provider);
-            vscode.window.showInformationMessage('Claude configuration saved.');
+            vscode.window.showInformationMessage('Claude configuration saved and verified.');
             return;
         }
         if (provider === 'openai') {
             const currentModel = cfg.get('openai.model') ?? defaults_1.DEFAULT_MODELS.openai;
-            const model = await pickModel('Select OpenAI Model', currentModel, [currentModel, defaults_1.DEFAULT_MODELS.openai, 'gpt-4.1', 'gpt-4o-mini']);
+            const model = await pickModel('Select OpenAI Model', currentModel, [currentModel, defaults_1.DEFAULT_MODELS.openai, 'gpt-5.4-mini']);
             if (!model)
                 return;
-            const stored = await promptAndStoreApiKey(context, 'openai');
+            const stored = await ensureApiKey(context, 'openai');
             if (!stored)
                 return;
+            await verifyProviderConnection(context, 'openai');
             await updateWorkspaceSetting('openai.model', model);
             await updateWorkspaceSetting('ai.provider', provider);
-            vscode.window.showInformationMessage('OpenAI configuration saved.');
+            vscode.window.showInformationMessage('OpenAI configuration saved and verified.');
             return;
         }
-        // Copilot + Goose: validate immediately and report status.
+        // Copilot: validate config and probe connection to confirm generation actually works.
+        // Goose remains implemented internally, but it is intentionally not selectable here.
+        if (provider === 'copilot') {
+            const currentFamily = cfg.get('copilot.modelFamily') ?? 'gpt-4o-mini';
+            const family = await pickModel('Select Copilot Model Family', currentFamily, [currentFamily, 'gpt-4o-mini', 'gpt-5', 'claude-3.5-sonnet']);
+            if (!family)
+                return;
+            await updateWorkspaceSetting('copilot.modelFamily', family);
+        }
         const instance = (0, factory_1.createProvider)(provider, context);
         await instance.validateConfig();
+        if (typeof instance.probeConnection === 'function') {
+            await instance.probeConnection();
+        }
         await updateWorkspaceSetting('ai.provider', provider);
         vscode.window.showInformationMessage(`${providerLabel(provider)} is configured and ready.`);
     }

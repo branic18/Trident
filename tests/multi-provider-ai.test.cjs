@@ -23,7 +23,7 @@ function installVscodeHarness() {
     'trident': {
       'ai.provider': 'openai',
       'claude.model': 'claude-sonnet-4-0',
-      'openai.model': 'gpt-4o-mini',
+      'openai.model': 'gpt-5.5',
     },
     'trident.goose': {
       enabled: true,
@@ -78,8 +78,8 @@ async function run() {
   const providerEnum = packageJson.contributes.configuration.properties['trident.ai.provider'].enum;
   assert.deepStrictEqual(
     providerEnum,
-    ['claude', 'openai', 'copilot', 'goose'],
-    'Expected all four providers to be exposed in configuration'
+    ['claude', 'openai', 'copilot'],
+    'Expected Goose to stay hidden from the user-facing provider configuration'
   );
 
   const { warnings, commands, workspaceConfig } = installVscodeHarness();
@@ -103,6 +103,16 @@ async function run() {
     packageName: 'demo-pkg',
     version: '1.0.0',
     npmSeverity: 'high',
+    isDirectDependency: true,
+    dependencyDepth: 1,
+    publicExploitSignal: {
+      hasPublicPoC: true,
+      evidence: ['Proof of concept exploit published'],
+    },
+    securityBoundary: {
+      kind: 'prod-exposed',
+      evidence: 'usedInFiles=src/index.ts',
+    },
     cvss: { score: 9.1, vectorString: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' },
     cwe: { ids: ['CWE-79'], names: ['Cross-site scripting'] },
     githubAdvisory: { id: 'GHSA-demo', summary: 'Demo advisory', url: 'https://example.com' },
@@ -132,6 +142,22 @@ async function run() {
   assert.deepStrictEqual(first, second, 'Expected cached result to be returned unchanged');
   assert.strictEqual(analyzeCalls, 1, 'Expected provider analysis to be cached for identical inputs');
   assert.strictEqual(warnings.length, 0, 'Expected no deprecation warning for a successful cached provider call');
+
+  const phaseBVariant = {
+    ...context,
+    dependencyDepth: 2,
+    publicExploitSignal: {
+      hasPublicPoC: false,
+      evidence: [],
+    },
+    securityBoundary: {
+      kind: 'unknown',
+      evidence: 'manual override',
+    },
+  };
+
+  await factory.analyzeWithProvider(provider, phaseBVariant, new AbortController().signal);
+  assert.strictEqual(analyzeCalls, 2, 'Expected Phase B context changes to invalidate the provider cache key');
 
   const deprecatedProvider = {
     type: 'openai',

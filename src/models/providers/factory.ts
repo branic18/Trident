@@ -19,7 +19,12 @@ const providerAnalysisCacheTtlMs = 5 * 60 * 1000;
 const providerAnalysisCacheMaxEntries = 128;
 
 function providerLabel(type: ProviderType): string {
-  return { claude: 'Claude', openai: 'OpenAI', copilot: 'Copilot', goose: 'Goose' }[type];
+  return {
+    claude: 'Claude',
+    openai: 'OpenAI',
+    copilot: 'Copilot',
+    goose: 'Goose (disabled)',
+  }[type];
 }
 
 function safeStringify(value: unknown): string {
@@ -71,6 +76,9 @@ export function createProvider(type: ProviderType, extensionContext: vscode.Exte
     case 'copilot':
       return new CopilotProvider();
     case 'goose':
+      // Goose stays wired for internal/legacy use only.
+      // When re-enabling it, revisit the cache key (recipePath/dataMode are not included yet)
+      // and the Goose config validation path (OpenRouter credentials are not validated here).
       return new GooseProvider(extensionContext);
     default: {
       const _exhaustive: never = type;
@@ -121,6 +129,9 @@ export async function analyzeWithProvider(
   const maxConcurrency = vscode.workspace
     .getConfiguration('trident.goose')
     .get<number>('maxConcurrency', 2);
+  // This limiter still reads Goose's concurrency setting because it was shared with the legacy
+  // workflow. If Goose comes back, verify this does not unintentionally govern the Copilot/
+  // Claude path more tightly than desired.
   sharedProviderLimiter.setMaxConcurrency(maxConcurrency);
 
   try {

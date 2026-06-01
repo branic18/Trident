@@ -38,10 +38,50 @@ const vscode = __importStar(require("vscode"));
 const http_1 = require("../http");
 const defaults_1 = require("./defaults");
 const validator_1 = require("../validator");
-const OPENAI_API_URL = 'https://api.openai.com/v1/chat/completions';
+const OPENAI_API_URL = 'https://api.openai.com/v1/responses';
 const OPENAI_API_KEY_SECRET = 'trident.openai.apiKey';
-function isRecord(value) {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
+function extractResponseText(body) {
+    if (!body || typeof body !== 'object')
+        return '';
+    const obj = body;
+    if (typeof obj.output_text === 'string') {
+        return obj.output_text;
+    }
+    if (typeof obj.text === 'string') {
+        return obj.text;
+    }
+    if (Array.isArray(obj.output)) {
+        const parts = [];
+        for (const item of obj.output) {
+            if (!item || typeof item !== 'object')
+                continue;
+            const outputItem = item;
+            if (typeof outputItem.text === 'string') {
+                parts.push(outputItem.text);
+                continue;
+            }
+            if (Array.isArray(outputItem.content)) {
+                for (const contentItem of outputItem.content) {
+                    if (contentItem && typeof contentItem === 'object') {
+                        const block = contentItem;
+                        if (typeof block.text === 'string') {
+                            parts.push(block.text);
+                        }
+                    }
+                }
+            }
+        }
+        if (parts.length > 0) {
+            return parts.join('');
+        }
+    }
+    if (obj.response && typeof obj.response === 'object') {
+        const responseObj = obj.response;
+        if (typeof responseObj.output_text === 'string') {
+            return responseObj.output_text;
+        }
+    }
+    return '';
 }
 function buildPrompt(context) {
     const cvssScore = context.cvss?.score ?? 'unknown';
@@ -51,6 +91,14 @@ function buildPrompt(context) {
     const fixName = context.fixAvailable?.name ?? 'unknown';
     const fixVersion = context.fixAvailable?.version ?? 'unknown';
     const usedInFiles = Array.isArray(context.usedInFiles) && context.usedInFiles.length ? context.usedInFiles.join(', ') : 'none';
+    const dependencyDepth = context.dependencyDepth ?? 'unknown';
+    const directDependency = context.isDirectDependency === true ? 'yes' : context.isDirectDependency === false ? 'no' : 'unknown';
+    const exploitSignal = context.publicExploitSignal?.hasPublicPoC
+        ? `detected (${context.publicExploitSignal.evidence.join('; ')})`
+        : 'not detected';
+    const securityBoundary = context.securityBoundary
+        ? `${context.securityBoundary.kind}${context.securityBoundary.evidence ? ` (${context.securityBoundary.evidence})` : ''}`
+        : 'unknown';
     const codeSnippetText = context.codeSnippet?.before ? `\nCode snippet:\n${context.codeSnippet.before}` : '';
     return (`You are a security advisor analyzing a Node.js dependency vulnerability.\n\n` +
         `Package: ${context.packageName}@${context.version}\n` +
@@ -60,6 +108,10 @@ function buildPrompt(context) {
         `Advisory: ${advisory}\n` +
         `Fix available: ${context.fixAvailable.type} (${fixName}@${fixVersion})\n` +
         `Used in files: ${usedInFiles}\n` +
+        `Dependency depth: ${dependencyDepth}\n` +
+        `Direct dependency: ${directDependency}\n` +
+        `Public exploit / PoC signal: ${exploitSignal}\n` +
+        `Security boundary: ${securityBoundary}\n` +
         `${codeSnippetText}\n\n` +
         `Respond with a JSON object only - no markdown, no surrounding text:\n` +
         `{\n` +
@@ -91,20 +143,44 @@ function parseJsonObjectFromText(text) {
     }
     throw new Error('OpenAI response was not valid JSON');
 }
-function extractAssistantJsonFromChatCompletions(bodyText) {
+function extractJsonFromResponses(bodyText) {
     const parsed = JSON.parse(bodyText);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('OpenAI response was not an object');
     }
-    const choices = parsed.choices;
-    if (!Array.isArray(choices) || choices.length < 1 || !isRecord(choices[0])) {
-        throw new Error('OpenAI response missing choices[0]');
+    const obj = parsed;
+    const responseText = extractResponseText(obj);
+    if (responseText) {
+        return parseJsonObjectFromText(responseText);
     }
-    const message = choices[0].message;
-    if (!isRecord(message) || typeof message.content !== 'string') {
-        throw new Error('OpenAI response missing choices[0].message.content');
+    if (typeof obj.output_text === 'string') {
+        return parseJsonObjectFromText(obj.output_text);
     }
-    return parseJsonObjectFromText(message.content);
+    if (Array.isArray(obj.output)) {
+        const fallbackText = [];
+        for (const item of obj.output) {
+            if (!item || typeof item !== 'object')
+                continue;
+            const outputItem = item;
+            if (typeof outputItem.text === 'string') {
+                fallbackText.push(outputItem.text);
+            }
+            if (Array.isArray(outputItem.content)) {
+                for (const contentItem of outputItem.content) {
+                    if (contentItem && typeof contentItem === 'object') {
+                        const block = contentItem;
+                        if (typeof block.text === 'string') {
+                            fallbackText.push(block.text);
+                        }
+                    }
+                }
+            }
+        }
+        if (fallbackText.length > 0) {
+            return parseJsonObjectFromText(fallbackText.join(''));
+        }
+    }
+    throw new Error('OpenAI responses payload did not include model text');
 }
 class OpenAIProvider {
     extensionContext;
@@ -116,6 +192,44 @@ class OpenAIProvider {
         const key = (await this.extensionContext.secrets.get(OPENAI_API_KEY_SECRET))?.trim();
         if (!key) {
             throw new Error('OpenAI API key not configured');
+        }
+    }
+    async probeConnection() {
+        const apiKey = (await this.extensionContext.secrets.get(OPENAI_API_KEY_SECRET))?.trim();
+        if (!apiKey) {
+            throw new Error('OpenAI API key not configured');
+        }
+        const model = vscode.workspace.getConfiguration('trident').get('openai.model')?.trim() ||
+            defaults_1.DEFAULT_MODELS.openai;
+        const res = await (0, http_1.httpPostJson)({
+            url: OPENAI_API_URL,
+            headers: {
+                authorization: `Bearer ${apiKey}`,
+            },
+            body: {
+                model,
+                input: [
+                    {
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'input_text',
+                                text: 'Reply with exactly the word OK.',
+                            },
+                        ],
+                    },
+                ],
+                max_output_tokens: 16,
+                store: false,
+            },
+        });
+        if (!res.ok) {
+            throw new Error(res.bodyText);
+        }
+        const parsed = JSON.parse(res.bodyText);
+        const text = extractResponseText(parsed) || (typeof parsed.output_text === 'string' ? parsed.output_text : '');
+        if (!text || !/ok/i.test(text)) {
+            throw new Error('OpenAI probe did not return an expected response');
         }
     }
     async analyze(context, signal) {
@@ -133,15 +247,65 @@ class OpenAIProvider {
             },
             body: {
                 model,
-                messages: [{ role: 'user', content: prompt }],
-                response_format: { type: 'json_object' },
+                input: [
+                    {
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'input_text',
+                                text: prompt,
+                            },
+                        ],
+                    },
+                ],
+                max_output_tokens: 2048,
+                store: false,
+                text: {
+                    format: {
+                        type: 'json_schema',
+                        name: 'model_insight',
+                        schema: {
+                            type: 'object',
+                            additionalProperties: false,
+                            required: ['priority', 'explanation', 'recommendedActions', 'codeFix'],
+                            properties: {
+                                priority: { type: 'string', enum: ['high', 'medium', 'low'] },
+                                explanation: { type: 'string' },
+                                recommendedActions: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                },
+                                codeFix: {
+                                    anyOf: [
+                                        {
+                                            type: 'object',
+                                            additionalProperties: false,
+                                            required: ['filePath', 'before', 'after', 'description', 'warnings'],
+                                            properties: {
+                                                filePath: { type: 'string' },
+                                                before: { type: 'string' },
+                                                after: { type: 'string' },
+                                                description: { type: 'string' },
+                                                warnings: {
+                                                    type: 'array',
+                                                    items: { type: 'string' },
+                                                },
+                                            },
+                                        },
+                                        { type: 'null' },
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                },
             },
             signal,
         });
         if (!res.ok) {
             throw new Error(res.bodyText);
         }
-        const insightRaw = extractAssistantJsonFromChatCompletions(res.bodyText);
+        const insightRaw = extractJsonFromResponses(res.bodyText);
         const validator = (0, validator_1.createModelInsightValidator)();
         return validator.validate(insightRaw);
     }

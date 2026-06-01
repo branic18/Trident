@@ -15,25 +15,25 @@ function run() {
     'Expected CSP nonce usage in webview content'
   );
   assert.ok(
-    contents.includes('goose-onboarding'),
-    'Expected onboarding banner markup'
+    contents.includes('AI Security Analysis'),
+    'Expected generic AI analysis header in webview content'
   );
   assert.ok(
     contents.includes('Was this analysis helpful?'),
-    'Expected feedback prompt text'
+    'Expected generic feedback prompt text'
   );
   assert.ok(
-    contents.includes('gooseFeedback'),
-    'Expected feedback message handler'
+    contents.includes('AI Analysis Unavailable'),
+    'Expected generic analysis error state in webview content'
   );
 
-  console.log('✅ Goose webview security tests passed');
+  console.log('✅ AI webview security tests passed');
 }
 
 try {
   run();
 } catch (err) {
-  console.error('❌ Goose webview security tests failed');
+  console.error('❌ AI webview security tests failed');
   console.error(err);
   process.exit(1);
 }

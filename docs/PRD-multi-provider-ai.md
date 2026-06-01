@@ -7,13 +7,16 @@ Goose CLI integration. All four providers share a common interface and output
 type. A factory layer routes requests, enforces concurrency limits, and fires
 a universal deprecation toast when any provider's model is no longer available.
 
-The work is split into two phases to avoid breaking existing functionality:
+The work is split into phases to avoid breaking existing functionality:
 
 - **Phase A** — Add providers. VulnContext shape unchanged. All providers output
   the new `ModelInsight` type. The Goose provider wraps the existing execution
   path and adapts its output.
 - **Phase B** — Migrate VulnContext to richer field set. Happens after Phase A
   is stable.
+- **Phase C** — Modernize the AI UI so prompts and status text are provider-
+  agnostic, then remove the old Goose-only flow once the new provider path is
+  stable.
 
 No provider is selected by default. The user must explicitly configure one
 before analysis runs.
@@ -113,8 +116,9 @@ prompts:
       +-- [A6] ModelInsight validator         <-- after A0
       +-- [A7] Provider config UI             <-- after A0
       |
-     [A8] extension.ts integration  <-- after A5, A6, A7
+[A8] extension.ts integration  <-- after A5, A6, A7
 [A9] package.json settings          <-- parallel with A0+
+[A10] phase C UI modernization + Goose decommission <-- LAST STEP, after A8/A9 are stable
 ```
 
 A0 must merge before any other task begins. A1–A4, A6, A7, A9 can all be done
@@ -555,6 +559,36 @@ minimum required for `vscode.lm`.
 
 ---
 
+### Phase C — AI UI Modernization and Legacy Goose Decommission
+
+This is the final phase and should happen only after Claude, OpenAI, and
+Copilot are stable in the new provider flow.
+
+**Goal:** keep the useful AI prompts and status UX, but make them provider-
+agnostic and remove the old Goose-specific user-facing path.
+
+**Phase C work:**
+
+1. Replace Goose-specific prompts and labels in the webview with generic AI
+   prompts that reflect the currently selected provider.
+2. Keep setup/error/status prompts, but render provider-specific copy for
+   Claude, OpenAI, and Copilot.
+3. Retain the provider factory and `ModelInsight` UI path as the single source
+   of truth for AI responses.
+4. Remove or gate the old Goose-only onboarding, install, feedback, cancel,
+   and status flows once the generic AI UI covers those cases.
+5. Leave dormant Goose implementation files in place until the team is ready
+   to delete them completely.
+6. Keep temporary internal handler names only if needed for compatibility, but
+   do not expose Goose-branded setup or install copy in the user-facing UI.
+
+**Acceptance:** the UI still provides AI prompts and analysis feedback, but the
+copy is provider-aware and the old Goose-only user flow is gone. User-facing
+copy must say AI, Claude, OpenAI, or Copilot, not Goose. Only Claude, OpenAI,
+and Copilot remain available to users.
+
+---
+
 ## Prerequisite Bug Fixes
 
 Do these before Phase A begins. They are small and unblock clean integration.
@@ -590,10 +624,11 @@ Phase B is out of scope for this PRD but is tracked here for continuity.
 **Goal:** Add richer fields to `VulnContext` so AI providers can produce more
 targeted analysis.
 
-**Planned new fields** (names TBD, finalize before starting):
-- Transitive chain depth and whether it's a direct dependency
-- Presence of public exploit / PoC
-- Whether the package is already behind a security boundary (auth-gated route, dev-only tool)
+**Planned new fields**:
+- `isDirectDependency?: boolean` - derived from the dependency path set and used to distinguish direct from transitive packages.
+- `dependencyDepth?: number | null` - shortest dependency chain depth, or `null` when no path is available.
+- `publicExploitSignal?: { hasPublicPoC: boolean; evidence: string[] }` - heuristic signal based on advisory text/URLs that mentions a public proof of concept or exploit.
+- `securityBoundary?: { kind: "dev-only" | "prod-exposed" | "unknown"; evidence?: string }` - heuristic context describing whether the dependency is still behind a dev-only or production boundary.
 
 **Steps:**
 1. Update `src/goose/buildVulnContext.ts` to populate new fields.
@@ -601,6 +636,13 @@ targeted analysis.
 3. Update all four provider prompts to reference new fields.
 4. Update `JsonSchemaValidator` if Goose's expected output changes.
 5. Migration is additive — all new fields should be optional to avoid breaking existing data.
+
+**Acceptance:**
+- The builder populates the new fields when enough data exists.
+- Missing signals remain optional and do not break existing scans.
+- Claude, OpenAI, and Copilot prompts include the new fields in a consistent order.
+- Cache behavior remains correct when Phase B fields change.
+- Tests cover the builder, provider cache key separation, and backward-compatible fallback behavior.
 
 ---
 

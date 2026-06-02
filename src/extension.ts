@@ -6,7 +6,7 @@ import { promisify } from 'util';
 import { buildVulnContext } from './goose/buildVulnContext';
 import { secureGooseExecution } from './goose/security';
 import { sanitizeId, sanitizePackageName, sanitizeVersion } from './goose/security';
-import { GooseCache } from './goose/cache';
+import { GooseCache, computeContextHash } from './goose/cache';
 import { ConcurrencyLimiter } from './goose/concurrency';
 import { configureProvider } from './models/configureProvider';
 import { analyzeWithProvider, createProvider } from './models/providers/factory';
@@ -17,7 +17,9 @@ import {
 } from './goose/accessibility';
 
 const execAsync = promisify(exec);
-const gooseCache = new GooseCache<unknown>({ maxEntries: 200, maxAgeMs: 24 * 60 * 60 * 1000 });
+const gooseCache = new GooseCache<unknown>({ maxEntries: 200, maxAgeMs: 7 * 24 * 60 * 60 * 1000 });
+// Bump this string whenever the AI prompt schema changes to invalidate old cached responses
+const AI_CACHE_VERSION = 'v3-impact-severity';
 const gooseLimiter = new ConcurrencyLimiter(2);
 const gooseAbortControllers = new Map<string, AbortController>();
 let currentPanel: vscode.WebviewPanel | null = null;
@@ -1182,9 +1184,27 @@ export async function onVulnSelected(vuln: VulnerabilitySelection) {
 
         if (signal.aborted) throw new Error('Aborted');
 
+        // Check cache before calling the AI
+        const cacheKey = sanitizedVulnId;
+        const contextHash = computeContextHash(context);
+        const cacheVersion = AI_CACHE_VERSION + ':' + providerType;
+        const cachedInsight = gooseCache.get(cacheKey, contextHash, cacheVersion);
+        if (cachedInsight) {
+            gooseAbortControllers.delete(vulnIdForStatus);
+            gooseMetrics.cacheHits += 1;
+            sendAiInsight(sanitizedVulnId, cachedInsight, providerType);
+            logGoose(`Cache hit for ${sanitizedVulnId}`);
+            logGooseMetrics(0);
+            return;
+        }
+
         sendStatus('Generating AI analysis...');
         const modelInsight = await analyzeWithProvider(provider, context, signal);
         gooseAbortControllers.delete(vulnIdForStatus);
+
+        // Save to cache and persist to disk
+        gooseCache.set(cacheKey, modelInsight, contextHash, cacheVersion);
+        savePersistentGooseCache();
 
         const executionTimeMs = Date.now() - requestStart;
         gooseMetrics.totalTimeMs += executionTimeMs;
@@ -1417,7 +1437,7 @@ function getWebviewContent(webview: vscode.Webview): string {
         #inspector-panel .severity-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 12px 0; }
         #inspector-panel .severity-item .label { font-size: 14px; color: #BBBBBB; }
         #inspector-panel .severity-item .value { font-size: 15px; color: #F7F7F7; }
-        #inspector-panel .remediation { background: #1A1A1A; border: 1px solid rgba(247,247,247,0.2); padding: 12px; margin: 12px 0; border-radius: 4px; display: grid; grid-template-columns: 1fr 1fr auto; gap: 12px; align-items: start; }
+        #inspector-panel .remediation { background: #1A1A1A; border: 1px solid rgba(247,247,247,0.2); padding: 12px; margin: 12px 0; border-radius: 4px; display: flex; flex-direction: column; gap: 8px; }
         #inspector-panel .remediation-col { display: flex; flex-direction: column; gap: 4px; }
         #inspector-panel .remediation-line { font-size: 15px; color: #F7F7F7; }
         #inspector-panel .copy-cmd { font-family: 'IBM Plex Mono', monospace; background: #21252E; padding: 8px 12px; font-size: 12px; border-radius: 4px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
@@ -1461,12 +1481,16 @@ function getWebviewContent(webview: vscode.Webview): string {
 
         /* AI Analysis Section Styles - WCAG 2.1 AA Compliant */
         .ai-section {
-          background: linear-gradient(135deg, #1a1a1a 0%, #252526 100%);
-          border: 2px solid #F19E21;
-          border-radius: 8px;
-          padding: 20px;
+          background: #1A1A1A;
+          border: 1px solid rgba(247,247,247,0.2);
+          border-radius: 5px;
+          padding: 0;
           margin: 20px 0;
-          font-family: 'IBM Plex Mono', monospace;
+          font-family: 'IBM Plex Sans', 'IBM Plex Mono', sans-serif;
+          overflow: hidden;
+        }
+        .ai-section-inner {
+          padding: 16px 20px 20px 20px;
         }
         .ai-pending {
           display: flex;
@@ -1488,17 +1512,15 @@ function getWebviewContent(webview: vscode.Webview): string {
           to { transform: rotate(360deg); }
         }
         .ai-section:focus-within {
-          border-color: #0678CF;
-          box-shadow: 0 0 0 2px rgba(6, 120, 207, 0.3);
+          border-color: rgba(247,247,247,0.2);
         }
         .ai-header {
           display: flex;
-          justify-content: space-between;
           align-items: center;
           margin-bottom: 10px;
           padding-bottom: 12px;
           border-bottom: 1px solid rgba(247,247,247,0.2);
-          gap: 12px;
+          gap: 8px;
         }
         .ai-subheader {
           display: block;
@@ -1506,61 +1528,190 @@ function getWebviewContent(webview: vscode.Webview): string {
           margin: 0 0 14px 0;
           padding: 0 2px 2px 2px;
         }
-        .ai-toggle-btn {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          min-width: 36px;
-          min-height: 36px;
-          padding: 6px;
-          border-radius: 6px;
-          border: 1px solid rgba(247,247,247,0.15);
-          background: rgba(255,255,255,0.04);
-          color: #BBBBBB;
-          cursor: pointer;
-          transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
-        }
-        .ai-toggle-btn:hover,
-        .ai-toggle-btn:focus {
-          background: rgba(255,255,255,0.1);
-          color: #F7F7F7;
-          border-color: rgba(247,247,247,0.3);
-        }
-        .ai-toggle-btn:focus {
-          outline: 2px solid #0678CF;
-          outline-offset: 2px;
-        }
-        .ai-section[data-expanded="false"] .ai-body {
-          display: none;
-        }
         .ai-body {
           display: block;
           width: 100%;
           clear: both;
-        }
-        .ai-section[data-expanded="false"] .ai-chevron {
-          transform: rotate(-90deg);
-        }
-        .ai-section[data-expanded="true"] .ai-chevron {
-          transform: rotate(0deg);
         }
         .ai-ended {
           border-color: #666;
           background: rgba(102, 102, 102, 0.12);
         }
         .ai-summary {
-          font-size: 13px;
+          font-size: 14px;
           color: #C9C9C9;
           margin: 8px 0 12px 0;
-          line-height: 1.4;
+          line-height: 1.5;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .ai-title {
           font-size: 18px;
-          font-weight: bold;
-          color: #F19E21;
+          font-weight: 600;
+          color: #F7F7F7;
           display: flex;
           align-items: center;
           gap: 8px;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .ai-subtitle {
+          font-size: 15px;
+          font-weight: 600;
+          color: #BBBBBB;
+          margin: 16px 0 6px 0;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .ai-description {
+          font-size: 14px;
+          color: #C9C9C9;
+          line-height: 1.5;
+          margin: 4px 0 0 0;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        /* AI Banner - very first item inside ai-section */
+        .ai-banner {
+          background: #1A1A1A;
+          border-bottom: 1px solid rgba(247,247,247,0.2);
+          border-radius: 5px 5px 0 0;
+          padding: 12px 16px;
+        }
+        .ai-banner-text {
+          color: #F7F7F7;
+          font-size: 13px;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
+          line-height: 1.4;
+        }
+        .ai-banner-meta {
+          color: #BBBBBB;
+          font-size: 11px;
+          font-family: 'IBM Plex Sans', sans-serif;
+          margin-top: 3px;
+          line-height: 1.3;
+        }
+        /* Severity tags */
+        .sev-tag {
+          display: inline-block;
+          padding: 3px 12px;
+          border-radius: 30px;
+          font-size: 13px;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
+          line-height: 1.4;
+          vertical-align: middle;
+        }
+        .sev-low { background: #1a3a7a; color: #ffffff; }
+        .sev-moderate { background: #E07B00; color: #000000; }
+        .sev-high { background: #C84800; color: #ffffff; }
+        .sev-critical { background: #B40E0E; color: #ffffff; }
+        .sev-unknown { background: #555555; color: #ffffff; }
+        /* Vulnerability stacked list in clustered severity */
+        .vuln-list-container {
+          border-radius: 5px;
+          overflow: hidden;
+          border: 1px solid rgba(247,247,247,0.2);
+          margin-top: 10px;
+        }
+        .vuln-list-item {
+          background: #1A1A1A;
+          border-top: 1px solid rgba(247,247,247,0.2);
+          padding: 10px 14px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          cursor: pointer;
+          transition: background 0.15s ease;
+          text-decoration: none;
+          overflow: hidden;
+          min-height: 0;
+        }
+        .vuln-list-item:first-child {
+          border-top: none;
+        }
+        .vuln-list-item:hover,
+        .vuln-list-item:focus {
+          background: rgba(247,247,247,0.06);
+          outline: none;
+        }
+        .vuln-list-item:focus {
+          outline: none;
+        }
+        .vuln-list-name {
+          font-size: 16px;
+          font-weight: 700;
+          color: #CCCCCC;
+          font-family: 'IBM Plex Sans', sans-serif;
+          flex: 1;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .vuln-list-item .sev-tag {
+          flex-shrink: 0;
+          white-space: nowrap;
+        }
+        /* Action checkbox items */
+        .action-check-item {
+          display: flex;
+          align-items: flex-start;
+          gap: 10px;
+          padding: 10px 0;
+          border-bottom: 1px solid rgba(247,247,247,0.1);
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .action-check-item:last-child {
+          border-bottom: none;
+        }
+        .action-checkbox {
+          width: 16px;
+          height: 16px;
+          min-width: 16px;
+          margin-top: 3px;
+          cursor: pointer;
+          appearance: none;
+          -webkit-appearance: none;
+          background: transparent;
+          border: 1.5px solid rgba(247,247,247,0.4);
+          border-radius: 3px;
+          position: relative;
+          flex-shrink: 0;
+        }
+        .action-checkbox:checked {
+          background: transparent;
+          border-color: rgba(247,247,247,0.7);
+        }
+        .action-checkbox:checked::after {
+          content: '';
+          position: absolute;
+          left: 3px;
+          top: 0px;
+          width: 5px;
+          height: 9px;
+          border: 2px solid #F7F7F7;
+          border-top: none;
+          border-left: none;
+          transform: rotate(45deg);
+        }
+        .action-checkbox:focus {
+          outline: none;
+        }
+        .action-check-label {
+          flex: 1;
+          font-size: 14px;
+          color: #E0E0E0;
+          line-height: 1.4;
+          cursor: pointer;
+        }
+        .action-check-label.checked {
+          text-decoration: line-through;
+          color: #888888;
+        }
+        .action-check-timestamp {
+          font-size: 11px;
+          color: #888888;
+          margin-top: 2px;
+          display: block;
         }
         .compliance-badge {
           background: rgba(6, 120, 207, 0.2);
@@ -1634,19 +1785,17 @@ function getWebviewContent(webview: vscode.Webview): string {
           margin: 20px 0;
         }
         .explanation-section h3, .impact-section h3, .actions-section h3 {
-          color: #F7F7F7;
-          font-size: 16px;
+          color: #BBBBBB;
+          font-size: 15px;
           margin-bottom: 8px;
-          font-weight: bold;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .human-explanation, .impact-description {
-          font-size: 15px;
+          font-size: 14px;
           line-height: 1.5;
-          color: #E0E0E0;
-          background: rgba(0,0,0,0.2);
-          padding: 12px;
-          border-radius: 4px;
-          border-left: 4px solid #F19E21;
+          color: #C9C9C9;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         
         /* Action List with Keyboard Navigation */
@@ -1887,6 +2036,17 @@ function getWebviewContent(webview: vscode.Webview): string {
           margin-top: 16px;
           padding-top: 12px;
           border-top: 1px solid rgba(247,247,247,0.2);
+          display: flex;
+          flex-direction: row;
+          align-items: center;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .feedback-label {
+          font-size: 13px;
+          color: #BBBBBB;
+          font-family: 'IBM Plex Sans', sans-serif;
+          white-space: nowrap;
         }
         .feedback-buttons {
           display: flex;
@@ -1897,10 +2057,11 @@ function getWebviewContent(webview: vscode.Webview): string {
           border: 1px solid #555;
           background: #21252E;
           color: #F7F7F7;
-          padding: 6px 10px;
+          padding: 6px 14px;
           border-radius: 4px;
           cursor: pointer;
           font-size: 12px;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .feedback-btn:hover {
           border-color: #0678CF;
@@ -2018,6 +2179,8 @@ function getWebviewContent(webview: vscode.Webview): string {
         let currentAdvisoryMeta = null;
         let currentVulnMeta = null;
         let currentAiProvider = null;
+        let currentAdvisories = [];
+        let checkedActions = {};
 
         function getProviderLabel(provider) {
           if (provider === 'claude') return 'Claude';
@@ -2489,6 +2652,8 @@ function getWebviewContent(webview: vscode.Webview): string {
           if (advisories.length === 0 && viaPackageNames.length === 0) {
             advisories = [{ title: 'Vulnerability', severity: d.severity, url: '#', source: '-', overview: 'See npm audit for details.', range: v.range }];
           }
+          currentAdvisories = advisories;
+          checkedActions = {};
           const depType = d.isDirect ? 'Direct dependency' : 'Transitive dependency';
           let html = '<div class="dep-type">' + depType + '</div><div class="package-name">' + d.name + '</div>';
 
@@ -2572,6 +2737,11 @@ function getWebviewContent(webview: vscode.Webview): string {
               fixType: (v.fixAvailable && v.fixAvailable.type) ? v.fixAvailable.type : 'none'
             };
           }
+          // AI section renders ABOVE all vulnerabilities
+          if (currentAiInsight && currentVulnId) {
+            html += renderAiSection();
+          }
+
           if (viaPackageNames.length > 0) {
             html += '<div style="margin-bottom:12px;font-size:14px;color:#BBBBBB;">Vulnerability from: ';
             html += viaPackageNames.map(pkg => '<span class="via-package-link" data-pkg="' + escapeHtml(pkg) + '" data-action="select-node">' + escapeHtml(pkg) + '</span>').join(', ');
@@ -2606,9 +2776,9 @@ function getWebviewContent(webview: vscode.Webview): string {
               const versionInfo = adv.range || v.range || '-';
               const scoreDisplay = adv.cvss && adv.cvss.score ? adv.cvss.score + ' (' + adv.severity + ')' : adv.severity;
               html += '<div style="border:1px solid rgba(247,247,247,0.35);padding:12px;margin:8px 0;border-radius:4px;">';
-              html += '<div style="font-size:15px;color:#BBBBBB;">REFERENCE: <a href="' + (adv.url||'#') + '" style="color:#0678CF;">' + (adv.source||'') + '</a></div>';
-              html += '<div style="font-size:15px;color:#BBBBBB;">Vulnerability reported for package version: ' + escapeHtml(versionInfo) + '</div>';
-              if (count === 1) html += '<div class="vul-title">' + escapeHtml(adv.title||'') + '</div>';
+              html += '<div style="font-size:14px;color:#BBBBBB;margin-bottom:6px;">REFERENCE: <a href="' + (adv.url||'#') + '" style="color:#0678CF;">' + (adv.source||'') + '</a></div>';
+              html += '<div style="font-size:14px;color:#BBBBBB;margin-bottom:8px;">Vulnerability reported for package version: ' + escapeHtml(versionInfo) + '</div>';
+              if (count === 1) html += '<div class="vul-title" style="margin-bottom:8px;">' + escapeHtml(adv.title||'') + '</div>';
               html += '<div class="vul-summary">' + escapeHtml((adv.overview||adv.summary||'').substring(0, 200)) + '</div>';
               html += '<div class="severity-grid">';
               html += '<div class="severity-item"><div class="label">Severity</div><div class="value">' + scoreDisplay + '</div></div>';
@@ -2619,21 +2789,27 @@ function getWebviewContent(webview: vscode.Webview): string {
               const upgradeTo = fix && typeof fix === 'object' && fix.version ? fix.version : (typeof fix === 'string' ? fix : fix === true ? 'latest' : null);
               const fixCmd = upgradeTo ? 'npm install ' + d.name + '@' + upgradeTo : '';
               const advUrl = adv.url || '#';
-              html += '<div class="remediation"><div class="remediation-col"><div class="remediation-line">Fix Available: ' + (fix ? 'Yes' : 'No') + '</div><div class="remediation-line">Upgrade To: ' + (upgradeTo || '-') + '</div></div>';
-              html += '<div class="remediation-col"><div class="remediation-line">Type: ' + (fix && fix.isSemVerMajor ? 'SemVer Major' : 'SemVer') + '</div><div class="remediation-line">Resolves: ' + (fix && fix.resolves ? fix.resolves.length + ' vulnerabilities' : '-') + '</div></div>';
-              if (fixCmd) {
-                html += '<div class="copy-cmd" data-action="copy-cmd" data-cmd="' + fixCmd.replace(/"/g, '&quot;') + '"><span>' + escapeHtml(fixCmd) + '</span><i class="bi bi-clipboard"></i></div>';
-              } else {
-                html += '<div class="copy-cmd"><a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="color:#0678CF;text-decoration:none;">See advisory</a><i class="bi bi-box-arrow-up-right"></i></div>';
+              if (upgradeTo) {
+                html += '<div class="remediation" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">';
+                html += '<span style="font-size:14px;color:#BBBBBB;white-space:nowrap;">Upgrade To: <strong style="color:#F7F7F7;">' + escapeHtml(upgradeTo) + '</strong></span>';
+                html += '<div class="copy-cmd" style="margin:0;width:fit-content;margin-left:auto;" data-action="copy-cmd" data-cmd="' + fixCmd.replace(/"/g, '&quot;') + '"><span>' + escapeHtml(fixCmd) + '</span><i class="bi bi-clipboard"></i></div>';
+                html += '</div>';
               }
-              html += '</div>';
               if (adv.cwe && adv.cwe.length) {
-                html += '<div style="margin-top:12px;"><div style="font-size:18px;">Weakness Classification (CWE)</div>';
+                html += '<div style="margin-top:12px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;">';
+                html += '<div>';
+                html += '<div style="font-size:18px;">Weakness Classification (CWE)</div>';
                 adv.cwe.forEach(cwe => {
                   const num = (cwe + '').replace(/^CWE-?/i, '');
                   const url = 'https://cwe.mitre.org/data/definitions/' + num + '.html';
                   html += '<div style="font-size:15px;color:#BBBBBB;margin:4px 0;"><a href="' + url + '" target="_blank" style="color:#0678CF;">' + cwe + '</a></div>';
                 });
+                html += '</div>';
+                html += '<a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;text-decoration:none;color:#6BB8FF;font-size:13px;padding:5px 10px;border:1px solid rgba(107,184,255,0.35);border-radius:4px;flex-shrink:0;">See advisory <i class="bi bi-box-arrow-up-right" style="font-size:11px;"></i></a>';
+                html += '</div>';
+              } else if (!upgradeTo) {
+                html += '<div style="margin-top:12px;display:flex;justify-content:flex-end;">';
+                html += '<a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;text-decoration:none;color:#6BB8FF;font-size:13px;padding:5px 10px;border:1px solid rgba(107,184,255,0.35);border-radius:4px;">See advisory <i class="bi bi-box-arrow-up-right" style="font-size:11px;"></i></a>';
                 html += '</div>';
               }
               html += '</div>';
@@ -2641,11 +2817,6 @@ function getWebviewContent(webview: vscode.Webview): string {
             if (count > 1) html += '</div></div>';
           });
           html += '</div>';
-          
-          // Always render the AI section when a vuln was selected (with or without an advisory object).
-          if (currentAiInsight && currentVulnId) {
-            html += renderAiSection();
-          }
           
           document.getElementById('inspector-content').innerHTML = html;
           const backBtn = document.getElementById('back-to-severity');
@@ -2702,26 +2873,48 @@ function getWebviewContent(webview: vscode.Webview): string {
           }
         }
 
+        const SHIELD_SPARK_ICON = '<svg width="20" height="20" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="flex-shrink:0;">' +
+          '<path d="M8 1L2.5 3.5V8C2.5 11.5 5 13.8 8 15C11 13.8 13.5 11.5 13.5 8V3.5L8 1Z" fill="#F7F7F7"/>' +
+          '<path d="M9.5 4.5L6.5 9H9L7 13.5L11.5 7.5H8.8L9.5 4.5Z" fill="#1A1A1A"/>' +
+          '</svg>';
+
         function buildAiSectionHtml(options) {
           const summaryMeta = options.summaryMeta || '';
           const bodyHtml = options.bodyHtml || '';
+          const bannerHtml = options.bannerHtml || '';
           const kindClass = options.kind ? ' ai-' + options.kind : '';
-          const expanded = options.expanded !== false;
           const ariaLabel = options.ariaLabel || 'AI Security Analysis';
           const sectionRole = options.role || 'region';
           const ariaLive = options.ariaLive ? ' aria-live="' + escapeHtml(options.ariaLive) + '"' : '';
-          const toggleLabel = expanded ? 'Collapse AI analysis' : 'Expand AI analysis';
 
-          return '<section class="ai-section' + kindClass + '" data-expanded="' + (expanded ? 'true' : 'false') + '" role="' + escapeHtml(sectionRole) + '" aria-label="' + escapeHtml(ariaLabel) + '"' + ariaLive + '>' +
+          return '<section class="ai-section' + kindClass + '" role="' + escapeHtml(sectionRole) + '" aria-label="' + escapeHtml(ariaLabel) + '"' + ariaLive + '>' +
+            (bannerHtml ? bannerHtml : '') +
+            '<div class="ai-section-inner">' +
             '<div class="ai-header">' +
-            '<div class="ai-title"><i class="bi bi-robot"></i> AI Security Analysis</div>' +
-            '<button type="button" class="ai-toggle-btn" data-action="toggle-ai-section" aria-expanded="' + (expanded ? 'true' : 'false') + '" aria-label="' + escapeHtml(toggleLabel) + '">' +
-            '<i class="bi bi-chevron-down ai-chevron" aria-hidden="true"></i>' +
-            '</button>' +
+            '<div class="ai-title">' + SHIELD_SPARK_ICON + ' AI Security Analysis</div>' +
             '</div>' +
-            '<div class="ai-subheader">' + summaryMeta + '</div>' +
+            (summaryMeta ? '<div class="ai-subheader">' + summaryMeta + '</div>' : '') +
             '<div class="ai-body">' + bodyHtml + '</div>' +
+            '</div>' +
             '</section>';
+        }
+
+        function getSeverityTagClass(severity) {
+          const s = (severity || '').toLowerCase();
+          if (s === 'critical') return 'sev-critical';
+          if (s === 'high') return 'sev-high';
+          if (s === 'moderate' || s === 'medium') return 'sev-moderate';
+          if (s === 'low') return 'sev-low';
+          return 'sev-unknown';
+        }
+
+        function getSeverityLabel(severity) {
+          const s = (severity || '').toLowerCase();
+          if (s === 'moderate') return 'Moderate';
+          if (s === 'critical') return 'Critical';
+          if (s === 'high') return 'High';
+          if (s === 'low') return 'Low';
+          return severity ? severity.charAt(0).toUpperCase() + severity.slice(1) : 'Unknown';
         }
 
         function renderAiSection() {
@@ -2731,6 +2924,9 @@ function getWebviewContent(webview: vscode.Webview): string {
           if (insight.pending) {
             const statusText = insight.status || 'Generating AI analysis…';
             const providerLabel = getProviderLabel(currentAiProvider);
+            const bannerHtml = '<div class="ai-banner">' +
+              '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
+              '</div>';
             const bodyHtml = '<div class="ai-pending"><span class="ai-spinner" aria-hidden="true"></span><span>' + escapeHtml(statusText) + '</span></div>' +
               '<div style="margin-top:12px;"><button class="copy-after-btn" data-action="ai-cancel" aria-label="Cancel AI analysis">' +
               '<i class="bi bi-x-circle"></i> Cancel</button></div>';
@@ -2740,6 +2936,7 @@ function getWebviewContent(webview: vscode.Webview): string {
               role: 'status',
               ariaLive: 'polite',
               ariaLabel: 'AI Security Analysis in progress',
+              bannerHtml: bannerHtml,
               summaryMeta: '<div class="provider-chip">' + escapeHtml(providerLabel) + '</div>',
               bodyHtml: bodyHtml
             });
@@ -2748,12 +2945,16 @@ function getWebviewContent(webview: vscode.Webview): string {
           }
 
           if (insight.canceled) {
+            const bannerHtml = '<div class="ai-banner">' +
+              '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
+              '</div>';
             const canceledHtml = buildAiSectionHtml({
               kind: 'ended',
               expanded: true,
               role: 'status',
               ariaLive: 'polite',
               ariaLabel: 'AI Security Analysis ended',
+              bannerHtml: bannerHtml,
               summaryMeta: '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>',
               bodyHtml: '<div class="ai-content">AI model call ended.</div>' +
                 '<div class="ai-content" style="margin-top:8px;">You can run this analysis again if you want a fresh result.</div>' +
@@ -2815,54 +3016,65 @@ function getWebviewContent(webview: vscode.Webview): string {
           
           if (!analysis) return '';
 
+          // Build banner - always shown as very first item
+          let bannerMetaLine = '';
+          if (metadata.analysisTimestamp) {
+            bannerMetaLine = 'Analysis completed: ' + formatTimestamp(metadata.analysisTimestamp);
+            if (metadata.processingTime) {
+              bannerMetaLine += ' \u2022 Processing time: ' + metadata.processingTime;
+            }
+          }
+          const bannerHtml = '<div class="ai-banner">' +
+            '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
+            (bannerMetaLine ? '<div class="ai-banner-meta">' + escapeHtml(bannerMetaLine) + '</div>' : '') +
+            '</div>';
+
           let bodyHtml = '';
-          if (analysis.devFacingSummary) {
-            bodyHtml += '<div class="ai-summary">' + escapeHtml(analysis.devFacingSummary) + '</div>';
-          }
 
-          if (currentAdvisoryMeta) {
-            bodyHtml += renderAdvisoryMeta(currentAdvisoryMeta);
-          }
-
-          if (analysis.priorityScore) {
-            const priorityClass = getPriorityClass(analysis.priorityScore);
-            const priorityPattern = accessibility.colorBlindFriendly?.priorityPattern || 'Priority level ' + analysis.priorityScore;
-
-            bodyHtml += '<div class="priority-section">';
-            bodyHtml += '<div class="priority-badge ' + priorityClass + '" role="img" aria-label="' + escapeHtml(priorityPattern) + '">';
-            bodyHtml += '<span class="priority-score">' + analysis.priorityScore + '</span>';
-            bodyHtml += '<span class="priority-max">/5</span>';
-            bodyHtml += '<div class="priority-pattern"></div>';
-            bodyHtml += '</div>';
-            bodyHtml += '</div>';
-            bodyHtml += renderExplainability();
-          }
-
+          // --- What this means ---
           if (analysis.humanExplanation) {
             bodyHtml += '<div class="explanation-section">';
-            bodyHtml += '<h3>What this means</h3>';
+            bodyHtml += '<div class="ai-subtitle">What this means</div>';
             bodyHtml += '<p class="human-explanation">' + escapeHtml(analysis.humanExplanation) + '</p>';
             bodyHtml += '</div>';
           }
 
-          if (analysis.recommendedActions && analysis.recommendedActions.length > 0) {
-            bodyHtml += '<div class="actions-section">';
-            bodyHtml += '<h3>Recommended actions</h3>';
-            bodyHtml += '<ol class="action-list" role="list">';
-            analysis.recommendedActions.forEach((action, idx) => {
-              const actionId = 'action-' + idx;
-              bodyHtml += '<li role="listitem">';
-              bodyHtml += '<button class="action-item" type="button" tabindex="0" id="' + actionId + '" data-action="copy-action" data-action-text="' + escapeHtml(action) + '" aria-label="Copy recommended action">';
-              bodyHtml += '<i class="bi bi-clipboard"></i>';
-              bodyHtml += '<div class="action-text">' + escapeHtml(action) + '</div>';
-              bodyHtml += '<span class="action-copy">Copy</span>';
-              bodyHtml += '</button>';
-              bodyHtml += '</li>';
-            });
-            bodyHtml += '</ol>';
-            if (accessibility.keyboardHints && accessibility.keyboardHints.length > 0) {
-              bodyHtml += '<div class="keyboard-hint" aria-label="Keyboard navigation">';
-              bodyHtml += '<i class="bi bi-keyboard"></i> ' + escapeHtml(accessibility.keyboardHints[0] || 'Use Tab to navigate actions');
+          // --- Impact on your project ---
+          const impactText = analysis.impactOnProject || buildImpactParagraph(currentVulnMeta, currentAdvisories);
+          if (impactText) {
+            bodyHtml += '<div class="impact-section">';
+            bodyHtml += '<div class="ai-subtitle">Impact on your project</div>';
+            bodyHtml += '<p class="impact-description">' + escapeHtml(impactText) + '</p>';
+            bodyHtml += '</div>';
+          }
+
+          // --- Clustered Severity ---
+          if (analysis.priorityScore) {
+            const sevLabel = getPrioritySeverityLabel(analysis.priorityScore);
+            const tagClass = getSeverityTagClass(sevLabel);
+            const scoreDisplay = analysis.priorityScore + '/5';
+            const rationale = analysis.severityRationale || buildSeverityRationaleFallback(analysis.priorityScore, sevLabel, currentVulnMeta);
+
+            bodyHtml += '<div class="explanation-section">';
+            bodyHtml += '<div class="ai-subtitle" style="display:inline-flex;align-items:center;gap:8px;">Clustered Severity: <span class="sev-tag ' + tagClass + '" aria-label="Severity score ' + escapeHtml(scoreDisplay) + '">' + escapeHtml(scoreDisplay) + '</span></div>';
+            if (rationale) {
+              bodyHtml += '<p class="ai-description" style="margin:6px 0 10px 0;">' + escapeHtml(rationale) + '</p>';
+            }
+
+            // Vulnerability list
+            if (currentAdvisories && currentAdvisories.length > 0) {
+              bodyHtml += '<div class="vuln-list-container" role="list">';
+              currentAdvisories.forEach((adv, idx) => {
+                const advTitle = adv.title || 'Unknown Vulnerability';
+                const advSev = adv.severity || (currentVulnMeta ? currentVulnMeta.severity : 'unknown');
+                const advTagClass = getSeverityTagClass(advSev);
+                const advSevLabel = getSeverityLabel(advSev);
+                const vulnAnchorId = 'vuln-entry-' + idx;
+                bodyHtml += '<div class="vuln-list-item" role="listitem" tabindex="0" data-action="scroll-to-vuln" data-vuln-idx="' + idx + '" aria-label="' + escapeHtml(advTitle) + ', ' + escapeHtml(advSevLabel) + ' severity">';
+                bodyHtml += '<span class="vuln-list-name">' + escapeHtml(advTitle) + '</span>';
+                bodyHtml += '<span class="sev-tag ' + advTagClass + '">' + escapeHtml(advSevLabel) + ' Severity</span>';
+                bodyHtml += '</div>';
+              });
               bodyHtml += '</div>';
             }
             bodyHtml += '</div>';
@@ -2876,28 +3088,41 @@ function getWebviewContent(webview: vscode.Webview): string {
             bodyHtml += renderCodeFixSection(analysis.codeFix);
           }
 
+          // --- Recommended Actions (checkboxes) ---
+          if (analysis.recommendedActions && analysis.recommendedActions.length > 0) {
+            bodyHtml += '<div class="actions-section">';
+            bodyHtml += '<div class="ai-subtitle">Recommended Actions</div>';
+            bodyHtml += '<div role="list">';
+            analysis.recommendedActions.forEach((action, idx) => {
+              const checkId = 'ai-action-chk-' + idx;
+              const isChecked = !!(checkedActions && checkedActions[idx]);
+              const ts = isChecked && checkedActions[idx] ? checkedActions[idx] : '';
+              bodyHtml += '<div class="action-check-item" role="listitem">';
+              bodyHtml += '<input type="checkbox" class="action-checkbox" id="' + checkId + '" data-action="toggle-action-check" data-action-idx="' + idx + '"' + (isChecked ? ' checked' : '') + ' aria-label="' + escapeHtml(action) + '">';
+              bodyHtml += '<div>';
+              bodyHtml += '<label class="action-check-label' + (isChecked ? ' checked' : '') + '" for="' + checkId + '">' + escapeHtml(action) + '</label>';
+              if (isChecked && ts) {
+                bodyHtml += '<span class="action-check-timestamp">Completed: ' + escapeHtml(ts) + '</span>';
+              }
+              bodyHtml += '</div>';
+              bodyHtml += '</div>';
+            });
+            bodyHtml += '</div>';
+            bodyHtml += '</div>';
+          }
+
+          // --- Feedback (horizontal) ---
           bodyHtml += '<div class="feedback-section">';
-          bodyHtml += '<div style="margin-bottom:6px;">Was this analysis helpful?</div>';
+          bodyHtml += '<span class="feedback-label">Was this analysis helpful?</span>';
           bodyHtml += '<div class="feedback-buttons">';
           bodyHtml += '<button class="feedback-btn" data-action="ai-feedback" data-helpful="true">Helpful</button>';
           bodyHtml += '<button class="feedback-btn" data-action="ai-feedback" data-helpful="false">Not helpful</button>';
           bodyHtml += '</div>';
           bodyHtml += '</div>';
 
-          if (metadata.analysisTimestamp) {
-            bodyHtml += '<div class="metadata-section">';
-            bodyHtml += '<div class="analysis-meta">';
-            bodyHtml += '<small>Analysis completed: ' + formatTimestamp(metadata.analysisTimestamp) + '</small>';
-            if (metadata.processingTime) {
-              bodyHtml += ' <small>• Processing time: ' + escapeHtml(metadata.processingTime) + '</small>';
-            }
-            bodyHtml += '</div>';
-            bodyHtml += '<div class="ai-disclaimer">AI-suggested explanation and fix. Review before applying changes.</div>';
-            bodyHtml += '</div>';
-          }
+          // summaryMeta empty: provider chip and compliance badge both hidden per UI spec
+          const summaryMeta = '';
 
-          const summaryMeta = '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>' +
-            (metadata.complianceLevel ? '<div class="compliance-badge" title="' + escapeHtml(metadata.complianceLevel) + '"><i class="bi bi-shield-check"></i> ' + escapeHtml(metadata.complianceLevel) + '</div>' : '');
           let existingExpanded = false;
           const inspectorContent = document.getElementById('inspector-content');
           const existingAiSection = inspectorContent ? inspectorContent.querySelector('.ai-section') : null;
@@ -2909,6 +3134,7 @@ function getWebviewContent(webview: vscode.Webview): string {
             kind: '',
             expanded: existingExpanded,
             ariaLabel: accessibility.ariaLabel || 'AI Security Analysis',
+            bannerHtml: bannerHtml,
             summaryMeta: summaryMeta,
             bodyHtml: bodyHtml,
           });
@@ -2920,6 +3146,55 @@ function getWebviewContent(webview: vscode.Webview): string {
           }
 
           return html;
+        }
+
+        function buildImpactText(vulnMeta) {
+          if (!vulnMeta) return '';
+          const parts = [];
+          if (vulnMeta.severity) parts.push('Severity: ' + vulnMeta.severity.charAt(0).toUpperCase() + vulnMeta.severity.slice(1));
+          if (vulnMeta.environment) parts.push('Environment: ' + vulnMeta.environment);
+          if (vulnMeta.fixType && vulnMeta.fixType !== 'none') parts.push('Fix available: ' + vulnMeta.fixType);
+          return parts.join(' \u2022 ');
+        }
+
+        function buildImpactParagraph(vulnMeta, advisories) {
+          if (!vulnMeta) return '';
+          const sev = (vulnMeta.severity || 'unknown').toLowerCase();
+          const sevCap = sev.charAt(0).toUpperCase() + sev.slice(1);
+          const env = vulnMeta.environment === 'dev' ? 'development' : (vulnMeta.environment === 'prod' ? 'production' : 'your project\\'s');
+          const count = Array.isArray(advisories) ? advisories.length : 0;
+          const vulnWord = count === 1 ? 'vulnerability' : 'vulnerabilities';
+          const hasFix = vulnMeta.fixType && vulnMeta.fixType !== 'none';
+          return sevCap + ' severity ' + (count > 0 ? count + ' ' + vulnWord + ' affect' : 'vulnerabilities affect') + ' this package in your ' + env + ' environment.' +
+            (hasFix ? ' A fix is available and should be applied promptly.' : ' No automatic fix is currently available — review the advisory for mitigations.');
+        }
+
+        function buildSeverityRationaleFallback(score, sevLabel, vulnMeta) {
+          if (!score) return '';
+          const label = (sevLabel || 'unknown');
+          const labelCap = label.charAt(0).toUpperCase() + label.slice(1);
+          const fixPart = vulnMeta && vulnMeta.fixType && vulnMeta.fixType !== 'none'
+            ? ' A fix is available, which reduces long-term risk if applied.'
+            : ' No fix is currently available, increasing the urgency of mitigation.';
+          return 'This package receives a ' + labelCap + ' priority rating (' + score + '/5) based on the severity of its known vulnerabilities, their exploitability, and overall exposure in this project.' + fixPart;
+        }
+
+        function getPrioritySeverityLabel(score) {
+          if (score >= 5) return 'critical';
+          if (score >= 4) return 'high';
+          if (score >= 3) return 'moderate';
+          if (score >= 2) return 'low';
+          return 'low';
+        }
+
+        function renderExplainabilityText() {
+          if (!currentVulnMeta) return '';
+          const parts = [];
+          if (currentVulnMeta.severity) parts.push('Severity: ' + currentVulnMeta.severity);
+          if (currentVulnMeta.environment) parts.push('Environment: ' + currentVulnMeta.environment);
+          if (currentVulnMeta.fixType) parts.push('Fix available: ' + currentVulnMeta.fixType);
+          if (!parts.length) return '';
+          return '<p class="ai-description" style="margin:6px 0 8px 0;">' + escapeHtml(parts.join(' \u2022 ')) + '</p>';
         }
 
         function renderCodeFixSection(codeFix) {
@@ -3041,6 +3316,8 @@ function getWebviewContent(webview: vscode.Webview): string {
             devFacingSummary: asString(raw.devFacingSummary) || asString(raw.summary),
             priorityScore: priorityToScore(raw.priority),
             priorityLabel: asString(raw.priority),
+            impactOnProject: asString(raw.impactOnProject) || '',
+            severityRationale: asString(raw.severityRationale) || '',
             recommendedActions: asArray(raw.recommendedActions),
             codeFix: raw.codeFix && typeof raw.codeFix === 'object' ? raw.codeFix : undefined
           };
@@ -3172,6 +3449,57 @@ function getWebviewContent(webview: vscode.Webview): string {
             case 'apply-fix': {
               applyCodeFix();
               break;
+            }
+            case 'scroll-to-vuln': {
+              event.preventDefault();
+              const idx = parseInt(target.getAttribute('data-vuln-idx') || '0', 10);
+              const inspectorContent = document.getElementById('inspector-content');
+              if (!inspectorContent) break;
+              // Find all vulnerability entry blocks (border-styled divs) in the vul-section
+              const vulSection = inspectorContent.querySelector('.vul-section');
+              if (!vulSection) break;
+              const vulEntries = vulSection.querySelectorAll('div[style*="border:1px solid rgba(247,247,247,0.35)"]');
+              const entry = vulEntries[idx] || vulEntries[0];
+              if (entry) {
+                entry.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+              break;
+            }
+          }
+        });
+
+        // Checkbox state handler (change event, not click)
+        document.addEventListener('change', (event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (!target) return;
+          const action = target.getAttribute('data-action');
+          if (action !== 'toggle-action-check') return;
+          const idx = parseInt(target.getAttribute('data-action-idx') || '0', 10);
+          const checked = target.checked;
+          if (!checkedActions) checkedActions = {};
+          if (checked) {
+            checkedActions[idx] = new Date().toLocaleString();
+          } else {
+            delete checkedActions[idx];
+          }
+          // Update label and timestamp without full re-render
+          const item = target.closest('.action-check-item');
+          if (item) {
+            const label = item.querySelector('.action-check-label');
+            if (label) {
+              if (checked) { label.classList.add('checked'); } else { label.classList.remove('checked'); }
+            }
+            let tsEl = item.querySelector('.action-check-timestamp');
+            if (checked) {
+              if (!tsEl) {
+                tsEl = document.createElement('span');
+                tsEl.className = 'action-check-timestamp';
+                const labelContainer = item.querySelector('label')?.parentElement;
+                if (labelContainer) labelContainer.appendChild(tsEl);
+              }
+              tsEl.textContent = 'Completed: ' + checkedActions[idx];
+            } else {
+              if (tsEl) tsEl.remove();
             }
           }
         });

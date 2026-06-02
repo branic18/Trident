@@ -7,6 +7,8 @@ export interface ModelInsight {
   explanation: string;
   recommendedActions: string[];
   codeFix?: CodeFix;
+  impactOnProject?: string;
+  severityRationale?: string;
 }
 
 export interface AIProvider {

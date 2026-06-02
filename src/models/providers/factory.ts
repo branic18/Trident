@@ -14,8 +14,9 @@ import type { AIProvider, ModelInsight, ProviderError, ProviderType } from './ty
 // Shared limiter for all provider analyze calls. This is intentionally module-scoped so all
 // callers share the same concurrency budget.
 const sharedProviderLimiter = new ConcurrencyLimiter(2);
-const providerAnalysisCache = new Map<string, { expiresAt: number; insight: ModelInsight }>();
+const providerAnalysisCache = new Map<string, { expiresAt: number; insight: ModelInsight; schemaVersion: string }>();
 const providerAnalysisCacheTtlMs = 5 * 60 * 1000;
+const PROVIDER_SCHEMA_VERSION = 'v3-impact-severity';
 const providerAnalysisCacheMaxEntries = 128;
 
 function providerLabel(type: ProviderType): string {
@@ -137,7 +138,7 @@ export async function analyzeWithProvider(
   try {
     const cacheKey = getProviderCacheKey(provider, context);
     const cached = providerAnalysisCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (cached && cached.expiresAt > Date.now() && cached.schemaVersion === PROVIDER_SCHEMA_VERSION) {
       return cached.insight;
     }
 
@@ -149,6 +150,7 @@ export async function analyzeWithProvider(
     providerAnalysisCache.set(cacheKey, {
       expiresAt: Date.now() + providerAnalysisCacheTtlMs,
       insight: validated,
+      schemaVersion: PROVIDER_SCHEMA_VERSION,
     });
     pruneProviderAnalysisCache();
     return validated;

@@ -4,6 +4,91 @@ exports.buildVulnContext = buildVulnContext;
 exports.buildVulnContextSync = buildVulnContextSync;
 const fileAnalysis_1 = require("./fileAnalysis");
 const security_1 = require("./security");
+function sanitizeSignalText(value) {
+    if (typeof value !== 'string') {
+        return '';
+    }
+    return value
+        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '[REMOVED_SCRIPT]')
+        .replace(/<iframe\b[^>]*>/gi, '[REMOVED_IFRAME]')
+        .replace(/javascript:/gi, 'javascript-removed:')
+        .replace(/data:text\/html/gi, 'data-html-removed')
+        .replace(/`[^`]*`/g, '[REMOVED_BACKTICKS]')
+        .replace(/\$\([^)]*\)/g, '[REMOVED_COMMAND_SUB]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 400);
+}
+function inferDependencyDepth(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) {
+        return null;
+    }
+    const depths = paths
+        .map((path) => (Array.isArray(path) ? path.length : 0))
+        .filter((depth) => depth > 0);
+    if (depths.length === 0) {
+        return null;
+    }
+    return Math.min(...depths);
+}
+function inferIsDirectDependency(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) {
+        return undefined;
+    }
+    return paths.some((path) => Array.isArray(path) && path.length === 1);
+}
+function inferPublicExploitSignal(context) {
+    const evidence = [];
+    const haystacks = [
+        context.githubAdvisory?.summary,
+        context.githubAdvisory?.url,
+        context.githubAdvisory?.id,
+    ]
+        .map(sanitizeSignalText)
+        .filter((value) => value.length > 0);
+    const exploitPattern = /(?:proof of concept|\bpoc\b|public exploit|weaponized exploit|exploit available|exploit published|publicly exploited)/i;
+    const negativePattern = /(?:no|without|not|none|absent).*(?:proof of concept|\bpoc\b|public exploit|exploit)|no public exploit signal|not detected/i;
+    for (const candidate of haystacks) {
+        if (negativePattern.test(candidate)) {
+            continue;
+        }
+        if (exploitPattern.test(candidate)) {
+            evidence.push(candidate);
+        }
+    }
+    if (evidence.length === 0) {
+        return undefined;
+    }
+    return {
+        hasPublicPoC: true,
+        evidence: [...new Set(evidence)].slice(0, 3),
+    };
+}
+function inferSecurityBoundary(context) {
+    const usedInFiles = Array.isArray(context.usedInFiles) ? context.usedInFiles : [];
+    const configLikePattern = /(^|\/)(test|tests|spec|specs|__tests__|storybook|stories|config|configs|scripts|build|webpack|vite|rollup|eslint|babel|tsconfig)(\/|\.|$)/i;
+    const sourceLikePattern = /\.(ts|tsx|js|jsx|mjs|cjs|json|yaml|yml)$/i;
+    if (context.environment === 'dev') {
+        return {
+            kind: 'dev-only',
+            evidence: 'environment=dev',
+        };
+    }
+    if (usedInFiles.length === 0) {
+        return undefined;
+    }
+    const onlyConfigOrTestFiles = usedInFiles.every((file) => configLikePattern.test(file) || !sourceLikePattern.test(file));
+    if (onlyConfigOrTestFiles) {
+        return {
+            kind: 'dev-only',
+            evidence: `usedInFiles=${usedInFiles.slice(0, 3).join(', ')}`,
+        };
+    }
+    return {
+        kind: 'prod-exposed',
+        evidence: `usedInFiles=${usedInFiles.slice(0, 3).join(', ')}`,
+    };
+}
 // CVSS parsing helper functions
 function parseCvssVector(vectorString) {
     if (!vectorString || typeof vectorString !== 'string') {
@@ -65,6 +150,23 @@ function sanitizeVulnContext(context) {
         packageName: (0, security_1.sanitizePackageName)(context.packageName),
         version: (0, security_1.sanitizeVersion)(context.version),
         npmSeverity: (0, security_1.validateSeverity)(context.npmSeverity),
+        isDirectDependency: context.isDirectDependency,
+        dependencyDepth: typeof context.dependencyDepth === 'number' ? context.dependencyDepth : context.dependencyDepth ?? null,
+        publicExploitSignal: context.publicExploitSignal
+            ? {
+                hasPublicPoC: Boolean(context.publicExploitSignal.hasPublicPoC),
+                evidence: (context.publicExploitSignal.evidence || [])
+                    .map((item) => sanitizeSignalText(item))
+                    .filter((item) => item.length > 0)
+                    .slice(0, 3),
+            }
+            : undefined,
+        securityBoundary: context.securityBoundary
+            ? {
+                kind: context.securityBoundary.kind,
+                evidence: context.securityBoundary.evidence ? sanitizeSignalText(context.securityBoundary.evidence) : undefined,
+            }
+            : undefined,
         cvss: (0, security_1.sanitizeCvssData)(context.cvss),
         cwe: (0, security_1.sanitizeCweData)(context.cwe),
         githubAdvisory: (0, security_1.sanitizeAdvisoryData)(context.githubAdvisory),
@@ -110,7 +212,7 @@ async function buildVulnContext(args) {
         environment = 'prod'; // Conservative default for security prioritization
     }
     // Build the context object
-    const context = {
+    const baseContext = {
         vulnId: args.vulnId,
         packageName: args.pkgName,
         version: args.pkgVersion,
@@ -139,6 +241,13 @@ async function buildVulnContext(args) {
         projectType: args.projectType,
         fixAvailable: args.fixInfo,
         codeSnippet: codeSnippet,
+    };
+    const context = {
+        ...baseContext,
+        isDirectDependency: inferIsDirectDependency(baseContext.paths),
+        dependencyDepth: inferDependencyDepth(baseContext.paths),
+        publicExploitSignal: inferPublicExploitSignal(baseContext),
+        securityBoundary: inferSecurityBoundary(baseContext),
     };
     // Apply comprehensive security sanitization
     return sanitizeVulnContext(context);
@@ -175,6 +284,68 @@ function buildVulnContextSync(args) {
         projectType: args.projectType,
         fixAvailable: args.fixInfo,
         codeSnippet: args.codeSnippet,
+        isDirectDependency: inferIsDirectDependency(args.paths || []),
+        dependencyDepth: inferDependencyDepth(args.paths || []),
+        publicExploitSignal: inferPublicExploitSignal({
+            vulnId: args.vulnId,
+            packageName: args.pkgName,
+            version: args.pkgVersion,
+            npmSeverity: args.npmSeverity,
+            cvss: {
+                score: args.cvssScore,
+                vectorString: args.cvssVector,
+                ...(parsedCvss && { parsed: parsedCvss })
+            },
+            cwe: (args.cweIds && args.cweIds.length) || (args.cweNames && args.cweNames.length)
+                ? {
+                    ids: args.cweIds || [],
+                    names: args.cweNames || []
+                }
+                : undefined,
+            githubAdvisory: (args.githubAdvisoryId || args.githubSummary || args.githubUrl)
+                ? {
+                    id: args.githubAdvisoryId,
+                    summary: args.githubSummary,
+                    url: args.githubUrl,
+                }
+                : undefined,
+            paths: args.paths || [],
+            usedInFiles: args.usedInFiles || [],
+            environment: args.environment,
+            projectType: args.projectType,
+            fixAvailable: args.fixInfo,
+            codeSnippet: args.codeSnippet,
+        }),
+        securityBoundary: inferSecurityBoundary({
+            vulnId: args.vulnId,
+            packageName: args.pkgName,
+            version: args.pkgVersion,
+            npmSeverity: args.npmSeverity,
+            cvss: {
+                score: args.cvssScore,
+                vectorString: args.cvssVector,
+                ...(parsedCvss && { parsed: parsedCvss })
+            },
+            cwe: (args.cweIds && args.cweIds.length) || (args.cweNames && args.cweNames.length)
+                ? {
+                    ids: args.cweIds || [],
+                    names: args.cweNames || []
+                }
+                : undefined,
+            githubAdvisory: (args.githubAdvisoryId || args.githubSummary || args.githubUrl)
+                ? {
+                    id: args.githubAdvisoryId,
+                    summary: args.githubSummary,
+                    url: args.githubUrl,
+                }
+                : undefined,
+            paths: args.paths || [],
+            usedInFiles: args.usedInFiles || [],
+            environment: args.environment,
+            projectType: args.projectType,
+            fixAvailable: args.fixInfo,
+            codeSnippet: args.codeSnippet,
+        }),
     };
     // Apply security sanitization
     return sanitizeVulnContext(context);

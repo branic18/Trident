@@ -52,7 +52,9 @@ const configureProvider_1 = require("./models/configureProvider");
 const factory_1 = require("./models/providers/factory");
 const accessibility_1 = require("./goose/accessibility");
 const execAsync = (0, util_1.promisify)(child_process_1.exec);
-const gooseCache = new cache_1.GooseCache({ maxEntries: 200, maxAgeMs: 24 * 60 * 60 * 1000 });
+const gooseCache = new cache_1.GooseCache({ maxEntries: 200, maxAgeMs: 7 * 24 * 60 * 60 * 1000 });
+// Bump this string whenever the AI prompt schema changes to invalidate old cached responses
+const AI_CACHE_VERSION = 'v3-impact-severity';
 const gooseLimiter = new concurrency_1.ConcurrencyLimiter(2);
 const gooseAbortControllers = new Map();
 let currentPanel = null;
@@ -63,6 +65,7 @@ let gooseLogPath = null;
 let gooseCachePath = null;
 let gooseSharedCachePath = null;
 let extensionContext = null;
+let currentSelectedVuln = null;
 const MAX_CODE_FIX_CHARS = 20000;
 const gooseMetrics = {
     totalRequests: 0,
@@ -70,10 +73,37 @@ const gooseMetrics = {
     errors: 0,
     totalTimeMs: 0
 };
+function getProviderDisplayName(provider) {
+    switch (provider) {
+        case 'claude':
+            return 'Claude';
+        case 'openai':
+            return 'OpenAI';
+        case 'copilot':
+            return 'GitHub Copilot';
+        case 'goose':
+            return 'AI provider';
+        default:
+            return 'AI provider';
+    }
+}
+function sendAiInsight(vulnId, data, provider) {
+    // TODO(goose-cleanup): Drop the legacy gooseInsight alias once all webview callers are migrated.
+    sendToWebview({ type: 'aiInsight', vulnId, data, provider });
+}
+function sendAiInsightError(vulnId, error, metadata, provider) {
+    // TODO(goose-cleanup): Drop the legacy gooseInsightError alias once all webview callers are migrated.
+    sendToWebview({ type: 'aiInsightError', vulnId, error, metadata, provider });
+}
 function activate(context) {
     extensionContext = context;
+    // Register the tree view provider immediately — before any other async or heavy work —
+    // so the Explorer sidebar never shows "no data provider registered".
+    const treeViewProvider = new VulnerabilityTreeViewProvider();
+    globalThis.__vulnTreeProvider = treeViewProvider;
+    vscode.window.registerTreeDataProvider('vulnerabilityView', treeViewProvider);
     if (!gooseOutput && typeof vscode.window.createOutputChannel === 'function') {
-        gooseOutput = vscode.window.createOutputChannel('Trident Goose');
+        gooseOutput = vscode.window.createOutputChannel('Trident AI');
     }
     try {
         fs.mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
@@ -115,13 +145,19 @@ function activate(context) {
                 await onVulnSelected(msg.vuln);
                 return;
             }
+            if (msg.command === 'aiRetry') {
+                if (currentSelectedVuln) {
+                    await onVulnSelected(currentSelectedVuln);
+                }
+                return;
+            }
             if (msg.command === 'applyCodeFix') {
                 await applyCodeFixFromWebview(msg.codeFix);
             }
-            if (msg.command === 'gooseCancel' && msg.vulnId) {
+            if ((msg.command === 'aiCancel' || msg.command === 'gooseCancel') && msg.vulnId) {
                 cancelGooseAnalysis(String(msg.vulnId));
             }
-            if (msg.command === 'gooseFeedback' && msg.vulnId) {
+            if ((msg.command === 'aiFeedback' || msg.command === 'gooseFeedback') && msg.vulnId) {
                 const helpful = Boolean(msg.helpful);
                 const reason = typeof msg.reason === 'string' ? msg.reason : '';
                 recordGooseEvent({ type: 'feedback', vulnId: msg.vulnId, helpful, reason });
@@ -131,13 +167,12 @@ function activate(context) {
             if (msg.command === 'openApiKeySettings') {
                 openApiKeySettings(context);
             }
+            if (msg.command === 'configureAiProvider') {
+                void vscode.commands.executeCommand('trident.configureAIProvider');
+            }
         });
         await runNpmAudit(panel, projectRoot);
     });
-    // Register the view
-    const treeViewProvider = new VulnerabilityTreeViewProvider();
-    globalThis.__vulnTreeProvider = treeViewProvider;
-    vscode.window.registerTreeDataProvider('vulnerabilityView', treeViewProvider);
     // Register a command to open the webview from the view's context
     const openWebviewCommand = vscode.commands.registerCommand('vulnerabilityView.openWebview', () => {
         vscode.commands.executeCommand('vulnerability-scanner.scan');
@@ -150,7 +185,7 @@ function activate(context) {
     const apiKeySettingsCommand = vscode.commands.registerCommand('trident.openApiKeySettings', () => {
         openApiKeySettings(context);
     });
-    // Register command for Trident | Add AI Insights (opens same tab as API Key in view)
+    // Keep the legacy command name wired to the generic AI provider setup flow for compatibility.
     const addAiInsightsCommand = vscode.commands.registerCommand('trident.addAiInsights', () => {
         openApiKeySettings(context);
     });
@@ -182,17 +217,13 @@ class VulnerabilityTreeViewProvider {
         return element;
     }
     getChildren(element) {
-        if (element) {
-            if (element.id === 'run-scanner') {
-                return Promise.resolve([]);
-            }
+        if (element)
             return Promise.resolve([]);
-        }
-        else {
-            const runScanner = new VulnerabilityItem("Run Scanner", "vulnerabilityView.openWebview", "run-scanner");
-            runScanner.collapsibleState = vscode.TreeItemCollapsibleState.None;
-            return Promise.resolve([runScanner]);
-        }
+        const runScanner = new VulnerabilityItem("Run Scanner", "vulnerabilityView.openWebview", "run-scanner");
+        runScanner.collapsibleState = vscode.TreeItemCollapsibleState.None;
+        const configureAiProvider = new VulnerabilityItem("Configure AI Provider", 'trident.configureAIProvider', 'configure-ai-provider');
+        configureAiProvider.collapsibleState = vscode.TreeItemCollapsibleState.None;
+        return Promise.resolve([runScanner, configureAiProvider]);
     }
 }
 function escapeHtml(str) {
@@ -204,140 +235,165 @@ function escapeHtml(str) {
 }
 const TRIDENT_OPENROUTER_API_KEY = 'trident.openrouter.apiKey';
 async function openApiKeySettings(context) {
-    const panel = vscode.window.createWebviewPanel('tridentApiKeySettings', 'Add AI Insights', vscode.ViewColumn.One, { enableScripts: true });
-    const hasKey = !!(await context.secrets.get(TRIDENT_OPENROUTER_API_KEY));
+    const panel = vscode.window.createWebviewPanel('tridentApiKeySettings', 'AI Provider Setup', vscode.ViewColumn.One, { enableScripts: true });
+    const provider = vscode.workspace.getConfiguration('trident').get('ai.provider') ?? undefined;
+    const providerLabel = getProviderDisplayName(provider);
+    const providerModelKey = provider === 'claude'
+        ? 'claude.model'
+        : provider === 'openai'
+            ? 'openai.model'
+            : provider === 'copilot'
+                ? 'copilot.modelFamily'
+                : undefined;
+    const secretKey = provider === 'claude'
+        ? 'trident.claude.apiKey'
+        : provider === 'openai'
+            ? 'trident.openai.apiKey'
+            : TRIDENT_OPENROUTER_API_KEY;
+    let providerModel = providerModelKey ? vscode.workspace.getConfiguration('trident').get(providerModelKey) : undefined;
+    // Copilot has no API key — hasKey only tracks secrets for claude/openai
+    const hasKey = (provider === 'copilot') ? false : !!(await context.secrets.get(secretKey));
     await context.globalState.update('trident.hasApiKey', hasKey);
-    const hasConsent = context.globalState.get('gooseConsent') === 'enabled';
-    panel.webview.html = getApiKeySettingsWebviewContent(hasKey, hasConsent);
+    panel.webview.html = getApiKeySettingsWebviewContent(hasKey, provider, providerLabel, providerModel);
     panel.webview.onDidReceiveMessage(async (msg) => {
         if (msg.command === 'saveApiKey' && typeof msg.apiKey === 'string') {
-            await context.secrets.store(TRIDENT_OPENROUTER_API_KEY, msg.apiKey.trim());
+            await context.secrets.store(secretKey, msg.apiKey.trim());
+            if (typeof msg.model === 'string' && msg.model.trim() && providerModelKey) {
+                await vscode.workspace.getConfiguration('trident').update(providerModelKey, msg.model.trim(), vscode.ConfigurationTarget.Workspace);
+                providerModel = msg.model.trim();
+            }
             await context.globalState.update('trident.hasApiKey', true);
             vscode.window.showInformationMessage('API key saved securely.');
-            const consent = context.globalState.get('gooseConsent') === 'enabled';
-            panel.webview.html = getApiKeySettingsWebviewContent(true, consent);
+            panel.webview.html = getApiKeySettingsWebviewContent(true, provider, providerLabel, providerModel);
+        }
+        else if (msg.command === 'saveModel' && typeof msg.model === 'string' && msg.model.trim() && providerModelKey) {
+            await vscode.workspace.getConfiguration('trident').update(providerModelKey, msg.model.trim(), vscode.ConfigurationTarget.Workspace);
+            providerModel = msg.model.trim();
+            vscode.window.showInformationMessage('Model updated.');
+            panel.webview.html = getApiKeySettingsWebviewContent(true, provider, providerLabel, providerModel);
         }
         else if (msg.command === 'deleteApiKey') {
-            await context.secrets.delete(TRIDENT_OPENROUTER_API_KEY);
+            await context.secrets.delete(secretKey);
             await context.globalState.update('trident.hasApiKey', false);
             vscode.window.showInformationMessage('API key deleted.');
-            panel.webview.html = getApiKeySettingsWebviewContent(false, context.globalState.get('gooseConsent') === 'enabled');
+            panel.webview.html = getApiKeySettingsWebviewContent(false, provider, providerLabel, providerModel);
         }
-        else if (msg.command === 'enableAiInsights') {
-            await context.globalState.update('gooseConsent', 'enabled');
-            vscode.window.showInformationMessage('AI Insights enabled. Click a vulnerability to get AI analysis.');
-            panel.webview.html = getApiKeySettingsWebviewContent(hasKey, true);
-        }
-        else if (msg.command === 'installGooseCli') {
-            await runGooseCliInstall();
+        else if (msg.command === 'configureAiProvider') {
+            await vscode.commands.executeCommand('trident.configureAIProvider');
         }
     });
 }
-async function runGooseCliInstall() {
-    const isWindows = process.platform === 'win32';
-    const terminal = vscode.window.createTerminal({ name: 'Trident: Install Goose CLI' });
-    terminal.show();
-    if (isWindows) {
-        terminal.sendText('irm https://raw.githubusercontent.com/block/goose/main/download_cli.ps1 | iex');
-        vscode.window.showInformationMessage('Goose CLI install started in terminal. After install, restart VS Code so PATH is updated.');
-    }
-    else {
-        terminal.sendText('curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash');
-        vscode.window.showInformationMessage('Goose CLI install started in terminal. After install, restart VS Code (or open a new terminal) so PATH is updated.');
-    }
-}
-function getApiKeySettingsWebviewContent(hasKey, hasConsent) {
-    const keyStatus = hasKey ? 'API key is configured.' : 'No API key configured.';
-    const consentStatus = hasConsent ? 'AI Insights enabled.' : 'AI Insights not yet enabled.';
+function getApiKeySettingsWebviewContent(hasKey, provider, providerLabel, providerModel) {
+    const isCopilot = provider === 'copilot';
+    const isApiKeyProvider = provider === 'claude' || provider === 'openai';
+    const modelLabel = isCopilot ? 'Model family' : 'Model ID';
+    const modelPlaceholder = provider === 'claude' ? 'e.g. claude-opus-4-8'
+        : provider === 'openai' ? 'e.g. gpt-5.5'
+            : provider === 'copilot' ? 'e.g. gpt-4o-mini, gpt-5, claude-3.5-sonnet'
+                : '';
+    const modelNote = isCopilot
+        ? 'Controls which Copilot model family is used. Leave blank to use gpt-4o-mini.'
+        : 'The full model ID is required (exact, case-sensitive).';
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Add AI Insights</title>
+  <title>AI Provider Setup</title>
   <style>
     body { font-family: 'IBM Plex Sans', -apple-system, sans-serif; background: #1e1e1e; color: #F7F7F7; padding: 24px; line-height: 1.6; max-width: 600px; }
     h2 { font-size: 18px; margin-bottom: 16px; color: #F7F7F7; }
     h3 { font-size: 15px; margin: 24px 0 8px 0; color: #F7F7F7; }
     p { font-size: 14px; color: #BBBBBB; margin-bottom: 12px; }
-    .provider { font-size: 14px; color: #BBBBBB; margin: 12px 0 4px 0; }
-    .provider strong { color: #F7F7F7; }
-    .label { font-size: 14px; color: #F7F7F7; margin: 20px 0 8px 0; display: block; }
+    .label { font-size: 14px; color: #F7F7F7; margin: 16px 0 6px 0; display: block; }
     textarea { width: 100%; min-height: 80px; padding: 12px; background: #252526; border: 1px solid #555; border-radius: 4px; color: #F7F7F7; font-family: inherit; font-size: 13px; resize: vertical; box-sizing: border-box; }
     textarea:focus { outline: none; border-color: #0678CF; }
     textarea::placeholder { color: #666; }
+    input[type="text"] { width: 100%; padding: 10px 12px; background: #252526; border: 1px solid #555; border-radius: 4px; color: #F7F7F7; font-family: 'IBM Plex Mono', monospace; font-size: 13px; box-sizing: border-box; }
+    input[type="text"]:focus { outline: none; border-color: #0678CF; }
+    input[type="text"]::placeholder { color: #666; }
     button { background: #0678CF; color: #F7F7F7; border: none; padding: 10px 20px; border-radius: 4px; font-size: 14px; cursor: pointer; margin-top: 8px; margin-right: 8px; }
     button:hover { background: #0568b8; }
     button.secondary { background: #555; }
     button.secondary:hover { background: #666; }
     .status { font-size: 12px; color: #22c55e; margin-top: 8px; }
-    .note { font-size: 12px; color: #888; margin-top: 12px; font-style: italic; }
+    .note { font-size: 12px; color: #888; margin-top: 8px; font-style: italic; }
     .section { margin-bottom: 20px; padding-bottom: 20px; border-bottom: 1px solid #333; }
     .section:last-of-type { border-bottom: none; }
-    code { background: #252526; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
-    .steps { margin: 8px 0; padding-left: 20px; }
-    .steps li { margin: 6px 0; color: #BBBBBB; font-size: 13px; }
+    .provider-chip { display: inline-flex; align-items: center; gap: 6px; background: rgba(6,120,207,0.15); color: #CFE8FF; padding: 4px 8px; border-radius: 999px; font-size: 12px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-start; margin-top: 8px; }
   </style>
 </head>
 <body>
-  <h2>Add AI Insights</h2>
-  <p>Enable AI-powered vulnerability analysis. Complete the steps below.</p>
+  <h2>AI Provider Setup</h2>
+  <p>Configure the active AI provider for vulnerability analysis.</p>
 
   <div class="section">
-    <h3>1. Enable AI Insights</h3>
-    <p>Allow Trident to run Goose AI for vulnerability explanations.</p>
-    ${hasConsent ? '<div class="status">' + escapeHtml(consentStatus) + '</div>' : '<button id="enable-btn">Enable AI Insights</button>'}
+    <h3>Selected provider</h3>
+    <div class="provider-chip">${escapeHtml(providerLabel)}</div>
+    <p class="note" style="margin-top:10px;">To switch providers, use the "Configure AI Provider" button below.</p>
+    <button id="configure-btn">Configure AI provider</button>
   </div>
 
+  ${isCopilot ? `
   <div class="section">
-    <h3>2. Install Goose CLI</h3>
-    <p>Goose CLI is required. Click the button to install it in a terminal:</p>
-    <button id="install-btn">Install Goose CLI</button>
-    <p class="note">After install, restart VS Code (or open a new terminal) so <code>goose</code> is on your PATH. Verify with <code>goose --version</code>.</p>
-    <p><strong>Manual install:</strong></p>
-    <ul class="steps">
-      <li>macOS/Linux: <code>curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash</code></li>
-      <li>macOS (Homebrew): <code>brew install --cask block-goose</code></li>
-      <li>Windows: Run in PowerShell: <code>irm https://github.com/block/goose/releases/download/stable/download_cli.ps1 | iex</code></li>
-    </ul>
+    <h3>Copilot model family</h3>
+    <p>GitHub Copilot uses your GitHub account — no API key required. Make sure the GitHub Copilot extension is installed and you are signed in.</p>
+    <label class="label" for="model-id">${escapeHtml(modelLabel)} <span style="color:#888;font-size:12px;">(optional — leave blank to use default)</span></label>
+    <input type="text" id="model-id" value="${escapeHtml(providerModel || 'gpt-4o-mini')}" placeholder="${escapeHtml(modelPlaceholder)}" />
+    <p class="note">${escapeHtml(modelNote)}</p>
+    <button id="update-model-btn">Save preference</button>
   </div>
-
+  ` : isApiKeyProvider ? `
   <div class="section">
-    <h3>3. API Key</h3>
-    <p>Configure your AI provider. Keys are stored securely and encrypted locally.</p>
-    <div class="provider"><strong>Pre-selected provider:</strong> OpenRouter</div>
-    <div class="provider"><strong>Pre-selected model:</strong> openai/gpt-5.2-codex</div>
-    <p><strong>OpenRouter:</strong> Get your API key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener" style="color:#0678CF;">openrouter.ai/keys</a> — create an account, add credits, then copy your API key.</p>
-    <p class="note">You can change the provider and model in settings (see <code>trident.goose.provider</code> and <code>trident.goose.model</code>). Any OpenRouter model you have access to should work.</p>
+    <h3>Credentials</h3>
     ${hasKey ? `
     <div class="status" style="margin-bottom:8px;">API key is configured.</div>
-    <div class="api-key-masked" style="font-family:monospace;font-size:13px;color:#BBBBBB;letter-spacing:2px;padding:8px 0;user-select:none;">${'*'.repeat(48)}</div>
-    <p><strong>If you delete your API key, you will not receive AI Insights within your vulnerability mapping.</strong></p>
-    <button id="delete-btn" class="secondary">Delete API Key</button>
+    <div style="font-family:monospace;font-size:13px;color:#BBBBBB;letter-spacing:2px;padding:8px 0;user-select:none;">${'*'.repeat(48)}</div>
+    <label class="label" for="model-id">${escapeHtml(modelLabel)}</label>
+    <input type="text" id="model-id" value="${escapeHtml(providerModel || '')}" placeholder="${escapeHtml(modelPlaceholder)}" />
+    <p class="note">${escapeHtml(modelNote)}</p>
+    <div class="row">
+      <button id="update-model-btn">Update Model</button>
+      <button id="delete-btn" class="secondary">Delete API Key</button>
+    </div>
     ` : `
-    <label class="label" for="api-key">Enter API key</label>
-    <textarea id="api-key" placeholder="Paste your OpenRouter API key here" rows="3"></textarea>
+    <label class="label" for="api-key">API key</label>
+    <textarea id="api-key" placeholder="Paste your ${escapeHtml(providerLabel)} API key here" rows="3"></textarea>
+    <label class="label" for="model-id">${escapeHtml(modelLabel)} <span style="color:#888;font-size:12px;">(optional — leave blank to use default)</span></label>
+    <input type="text" id="model-id" value="${escapeHtml(providerModel || '')}" placeholder="${escapeHtml(modelPlaceholder)}" />
     <button id="save-btn">Save</button>
-    <div class="status" id="status">${escapeHtml(keyStatus)}</div>
     `}
   </div>
+  ` : ''}
 
   <script>
     const vscode = acquireVsCodeApi();
     const saveBtn = document.getElementById('save-btn');
     if (saveBtn) saveBtn.addEventListener('click', () => {
-      const key = document.getElementById('api-key').value.trim();
+      const key = document.getElementById('api-key') ? document.getElementById('api-key').value.trim() : '';
+      const modelEl = document.getElementById('model-id');
+      const model = modelEl ? modelEl.value.trim() : '';
       if (key) {
-        vscode.postMessage({ command: 'saveApiKey', apiKey: key });
+        vscode.postMessage({ command: 'saveApiKey', apiKey: key, model: model || undefined });
       } else {
         alert('Please enter an API key.');
       }
     });
+    const updateModelBtn = document.getElementById('update-model-btn');
+    if (updateModelBtn) updateModelBtn.addEventListener('click', () => {
+      const modelEl = document.getElementById('model-id');
+      const model = modelEl ? modelEl.value.trim() : '';
+      if (model) {
+        vscode.postMessage({ command: 'saveModel', model });
+      } else {
+        alert('Please enter a value.');
+      }
+    });
     const deleteBtn = document.getElementById('delete-btn');
     if (deleteBtn) deleteBtn.addEventListener('click', () => vscode.postMessage({ command: 'deleteApiKey' }));
-    const enableBtn = document.getElementById('enable-btn');
-    if (enableBtn) enableBtn.addEventListener('click', () => vscode.postMessage({ command: 'enableAiInsights' }));
-    document.getElementById('install-btn').addEventListener('click', () => vscode.postMessage({ command: 'installGooseCli' }));
+    const configureBtn = document.getElementById('configure-btn');
+    if (configureBtn) configureBtn.addEventListener('click', () => vscode.postMessage({ command: 'configureAiProvider' }));
   </script>
 </body>
 </html>`;
@@ -441,7 +497,16 @@ async function runNpmAudit(panel, projectRoot) {
             provider.setAuditPayload(auditResults);
         let apiKeyInstalled = false;
         try {
-            apiKeyInstalled = extensionContext ? !!(await extensionContext.secrets.get(TRIDENT_OPENROUTER_API_KEY)) : false;
+            const configuredProvider = vscode.workspace.getConfiguration('trident').get('ai.provider');
+            if (configuredProvider === 'copilot') {
+                apiKeyInstalled = true; // Copilot uses GitHub OAuth — no separate API key needed
+            }
+            else if (configuredProvider === 'claude' && extensionContext) {
+                apiKeyInstalled = !!(await extensionContext.secrets.get('trident.claude.apiKey'));
+            }
+            else if (configuredProvider === 'openai' && extensionContext) {
+                apiKeyInstalled = !!(await extensionContext.secrets.get('trident.openai.apiKey'));
+            }
         }
         catch {
             // Don't block canvas load if secrets API fails
@@ -490,7 +555,7 @@ function resolveRecipePathForExtension(recipePath, projectRoot) {
     }
     return recipePath;
 }
-function getRecipeVersion(recipePath) {
+function _getRecipeVersion(recipePath) {
     try {
         const resolved = resolveRecipePathForExtension(recipePath, vscode.workspace.workspaceFolders?.[0]?.uri.fsPath);
         const stat = fs.statSync(resolved);
@@ -597,7 +662,7 @@ function pruneCacheByAuditResults(auditResults) {
     gooseCache.pruneByKeys(validKeys);
     savePersistentGooseCache();
 }
-async function ensureGooseAvailable() {
+async function _ensureGooseAvailable() {
     if (gooseChecked)
         return gooseAvailable;
     gooseChecked = true;
@@ -613,7 +678,7 @@ async function ensureGooseAvailable() {
         return false;
     }
 }
-async function ensureGooseConsent() {
+async function _ensureGooseConsent() {
     if (!extensionContext)
         return true;
     const consent = extensionContext.globalState.get('gooseConsent');
@@ -631,8 +696,9 @@ async function ensureGooseConsent() {
 }
 function classifyGooseError(err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/canceled/i.test(msg))
+    if (/(canceled|cancelled|aborted|aborterror|operation was aborted|request aborted)/i.test(msg)) {
         return { type: 'canceled', message: msg };
+    }
     if (/timeout/i.test(msg))
         return { type: 'timeout', message: msg };
     if (/invalid json|parse/i.test(msg))
@@ -767,6 +833,9 @@ async function runSecureGooseWithRetry(context, workingDir, recipePath, signal, 
     }
     throw lastError ?? new Error('Goose execution failed');
 }
+// Satisfy TypeScript's "declared but never read" diagnostic for the Goose functions above.
+// These are kept intact for when Goose is re-enabled; reading them here counts as a usage.
+void [_getRecipeVersion, _ensureGooseAvailable, _ensureGooseConsent, parseGooseOutput, logGooseParseFailure, runSecureGooseWithRetry];
 async function openSuggestedDiff(before, after, languageId, title) {
     const beforeDoc = await vscode.workspace.openTextDocument({ content: before, language: languageId });
     const afterDoc = await vscode.workspace.openTextDocument({ content: after, language: languageId });
@@ -868,11 +937,16 @@ function cancelGooseAnalysis(vulnId) {
         return;
     controller.abort();
     gooseAbortControllers.delete(key);
-    sendToWebview({ type: 'gooseInsightError', vulnId: key, error: 'AI analysis canceled' });
+    sendAiInsight(key, {
+        canceled: true,
+        status: 'AI model call ended.',
+        analysis: null
+    });
 }
 async function onVulnSelected(vuln) {
     // ===== PHASE 1: SECURITY VALIDATION =====
     console.log('🔒 Starting secure vulnerability analysis...');
+    currentSelectedVuln = vuln;
     const config = getGooseConfig();
     gooseCache.configure({ maxEntries: config.cacheMaxEntries, maxAgeMs: config.cacheMaxAgeMs });
     gooseLimiter.setMaxConcurrency(config.maxConcurrency);
@@ -883,18 +957,24 @@ async function onVulnSelected(vuln) {
         vulnIdForStatus = (0, security_2.sanitizeId)(String(vuln.id || `${vuln.packageName || 'pkg'}:${vuln.version || 'unknown'}:${vuln.title || 'vuln'}`));
     }
     catch { /* use unknown */ }
-    const sendStatus = (status) => sendToWebview({ type: 'gooseInsight', vulnId: vulnIdForStatus, data: { pending: true, status } });
     const providerSetting = vscode.workspace.getConfiguration('trident').get('ai.provider');
     const providerTypeRaw = (providerSetting || '').trim();
-    const providerType = (providerTypeRaw === 'claude' || providerTypeRaw === 'openai' || providerTypeRaw === 'copilot' || providerTypeRaw === 'goose')
+    if (providerTypeRaw === 'goose') {
+        // Goose is intentionally hidden from the provider selector for now.
+        // Leave this branch in place so old workspace settings fail closed instead of silently
+        // re-enabling a provider that still needs cache-key and credential-validation fixes.
+        sendAiInsightError(vulnIdForStatus, 'The selected AI provider is temporarily unavailable. Choose Claude, OpenAI, or Copilot in settings.', undefined, 'goose');
+        vscode.window.showInformationMessage('The selected AI provider is temporarily unavailable. Choose Claude, OpenAI, or Copilot in settings.');
+        logGoose('AI analysis skipped: Goose provider is disabled.');
+        logGooseMetrics(0);
+        return;
+    }
+    const providerType = (providerTypeRaw === 'claude' || providerTypeRaw === 'openai' || providerTypeRaw === 'copilot')
         ? providerTypeRaw
         : null;
+    const sendStatus = (status) => sendAiInsight(vulnIdForStatus, { pending: true, status }, providerType);
     if (!providerType) {
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: vulnIdForStatus,
-            error: 'No AI provider configured. Configure one to enable AI insights.'
-        });
+        sendAiInsightError(vulnIdForStatus, 'No AI provider configured. Configure one to enable AI insights.');
         vscode.window.showInformationMessage('No AI provider configured. Configure one to enable AI insights.', 'Configure').then(choice => {
             if (choice === 'Configure') {
                 void vscode.commands.executeCommand('trident.configureAIProvider');
@@ -904,16 +984,23 @@ async function onVulnSelected(vuln) {
         logGooseMetrics(0);
         return;
     }
-    sendStatus('Checking AI consent...');
-    logGoose('Checking AI consent...');
-    const consentOk = await ensureGooseConsent();
-    if (!consentOk) {
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: vulnIdForStatus,
-            error: 'AI analysis disabled. Enable in settings or consent prompt.'
-        });
-        logGoose('AI analysis skipped: user declined consent.');
+    // Register the AbortController NOW — before any async work — so Cancel works immediately.
+    const abortController = new AbortController();
+    const { signal } = abortController;
+    gooseAbortControllers.set(vulnIdForStatus, abortController);
+    // The Goose-era consent gate was designed for running an external CLI process.
+    // For configured API providers (claude/openai/copilot) the user already gave
+    // consent by setting up their API key or GitHub Copilot sign-in — skip the gate.
+    if (extensionContext) {
+        const existing = extensionContext.globalState.get('gooseConsent');
+        if (existing !== 'enabled') {
+            void extensionContext.globalState.update('gooseConsent', 'enabled');
+        }
+    }
+    sendStatus('Preparing AI analysis...');
+    logGoose('Starting AI analysis...');
+    if (signal.aborted) {
+        gooseAbortControllers.delete(vulnIdForStatus);
         logGooseMetrics(0);
         return;
     }
@@ -928,12 +1015,9 @@ async function onVulnSelected(vuln) {
         sanitizedPkgName = (0, security_2.sanitizePackageName)(vuln.packageName || '');
     }
     catch (err) {
+        gooseAbortControllers.delete(vulnIdForStatus);
         const message = err instanceof Error ? err.message : String(err);
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: fallbackId,
-            error: 'AI analysis failed due to invalid vulnerability data.'
-        });
+        sendAiInsightError(fallbackId, 'AI analysis failed due to invalid vulnerability data.');
         logGoose(`Input validation failed: ${message}`);
         gooseMetrics.errors += 1;
         logGooseMetrics(0);
@@ -974,35 +1058,64 @@ async function onVulnSelected(vuln) {
             fixInfo: normalizeFixInfo(vuln.fixAvailable),
             codeSnippet: config.dataMode === 'metadata' ? undefined : normalizeCodeSnippet(vuln.codeSnippet),
         });
+        if (signal.aborted)
+            throw new Error('Aborted');
         console.log(`📋 Context built with ${Object.keys(context).length} security-validated fields`);
         if (!extensionContext) {
             throw new Error('Extension context not initialized');
         }
-        sendStatus('Validating AI provider configuration...');
+        sendStatus(`Checking ${getProviderDisplayName(providerType)} connection...`);
         const provider = (0, factory_1.createProvider)(providerType, extensionContext);
         await provider.validateConfig();
+        if (signal.aborted)
+            throw new Error('Aborted');
+        // Check cache before calling the AI
+        const cacheKey = sanitizedVulnId;
+        const contextHash = (0, cache_1.computeContextHash)(context);
+        const cacheVersion = AI_CACHE_VERSION + ':' + providerType;
+        const cachedInsight = gooseCache.get(cacheKey, contextHash, cacheVersion);
+        if (cachedInsight) {
+            gooseAbortControllers.delete(vulnIdForStatus);
+            gooseMetrics.cacheHits += 1;
+            sendAiInsight(sanitizedVulnId, cachedInsight, providerType);
+            logGoose(`Cache hit for ${sanitizedVulnId}`);
+            logGooseMetrics(0);
+            return;
+        }
         sendStatus('Generating AI analysis...');
-        const abortController = new AbortController();
-        gooseAbortControllers.set(sanitizedVulnId, abortController);
-        const modelInsight = await (0, factory_1.analyzeWithProvider)(provider, context, abortController.signal);
-        gooseAbortControllers.delete(sanitizedVulnId);
+        const modelInsight = await (0, factory_1.analyzeWithProvider)(provider, context, signal);
+        gooseAbortControllers.delete(vulnIdForStatus);
+        // Save to cache and persist to disk
+        gooseCache.set(cacheKey, modelInsight, contextHash, cacheVersion);
+        savePersistentGooseCache();
         const executionTimeMs = Date.now() - requestStart;
         gooseMetrics.totalTimeMs += executionTimeMs;
-        sendToWebview({ type: 'gooseInsight', vulnId: sanitizedVulnId, data: modelInsight });
+        sendAiInsight(sanitizedVulnId, modelInsight, providerType);
         logGooseMetrics(executionTimeMs);
         recordGooseEvent({ type: 'success', vulnId: sanitizedVulnId, provider: providerType, executionTimeMs });
     }
     catch (err) {
-        console.error('❌ Secure Goose execution failed:', err);
-        gooseAbortControllers.delete(sanitizedVulnId);
+        console.error('❌ Secure AI execution failed:', err);
+        gooseAbortControllers.delete(vulnIdForStatus);
         const classified = classifyGooseError(err);
+        if (classified.type === 'canceled') {
+            logGoose(`AI analysis canceled for ${sanitizedVulnId}`);
+            recordGooseEvent({ type: 'canceled', vulnId: sanitizedVulnId, provider: providerType });
+            sendAiInsight(sanitizedVulnId, {
+                canceled: true,
+                status: 'AI model call ended.',
+                analysis: null
+            }, providerType);
+            logGooseMetrics(0);
+            return;
+        }
         logGoose(`AI provider error (${classified.type}): ${classified.message}`);
         gooseMetrics.errors += 1;
         logGooseMetrics(0);
         recordGooseEvent({ type: 'error', vulnId: sanitizedVulnId, errorType: classified.type });
         // Enhanced error reporting - show user-friendly, action-oriented messages
         let errMsg = err instanceof Error ? err.message : String(err);
-        errMsg = errMsg.replace(/^.*?Secure Goose execution failed:\s*/i, '').replace(/^Error:\s*/i, '').trim();
+        errMsg = errMsg.replace(/^.*?Secure AI execution failed:\s*/i, '').replace(/^Error:\s*/i, '').trim();
         const lower = errMsg.toLowerCase();
         const isValidation = lower.includes('validation');
         const isCreditsOrAccount = /credits|account|provider|add more/i.test(errMsg);
@@ -1013,24 +1126,19 @@ async function onVulnSelected(vuln) {
         else if (isCreditsOrAccount) {
             secureErrorMessage = 'Please check your account with your provider to add more credits, then reopen this panel to generate your insights.';
         }
-        else if (/api|key|auth|401|403|timeout|timed out|failed|error|not found|invalid/i.test(errMsg)) {
+        else if (/api|key|auth|401|403|timeout|timed out|failed|error|not found|invalid|not available|copilot|sign in|consent|blocked|quota|rate.?limit/i.test(errMsg)) {
             secureErrorMessage = errMsg;
         }
         else {
             secureErrorMessage = 'AI analysis temporarily unavailable';
         }
-        sendToWebview({
-            type: 'gooseInsightError',
-            vulnId: sanitizedVulnId,
-            error: secureErrorMessage,
-            metadata: {
-                timestamp: new Date().toISOString(),
-                securityStatus: 'Error handled securely',
-                originalPackage: `${sanitizedPkgName}@${sanitizedVersion}`,
-                accessibilitySupport: true,
-                errorScreenReaderText: `AI analysis failed for ${sanitizedPkgName}. ${secureErrorMessage}`
-            }
-        });
+        sendAiInsightError(sanitizedVulnId, secureErrorMessage, {
+            timestamp: new Date().toISOString(),
+            securityStatus: 'Error handled securely',
+            originalPackage: `${sanitizedPkgName}@${sanitizedVersion}`,
+            accessibilitySupport: true,
+            errorScreenReaderText: `AI analysis failed for ${sanitizedPkgName}. ${secureErrorMessage}`
+        }, providerType);
         console.log(`🔒 Error handled securely for ${sanitizedPkgName}@${sanitizedVersion}`);
     }
 }
@@ -1198,7 +1306,7 @@ function getWebviewContent(webview) {
         #inspector-panel .severity-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 12px 0; }
         #inspector-panel .severity-item .label { font-size: 14px; color: #BBBBBB; }
         #inspector-panel .severity-item .value { font-size: 15px; color: #F7F7F7; }
-        #inspector-panel .remediation { background: #1A1A1A; border: 1px solid rgba(247,247,247,0.2); padding: 12px; margin: 12px 0; border-radius: 4px; display: grid; grid-template-columns: 1fr 1fr auto; gap: 12px; align-items: start; }
+        #inspector-panel .remediation { background: #1A1A1A; border: 1px solid rgba(247,247,247,0.2); padding: 12px; margin: 12px 0; border-radius: 4px; display: flex; flex-direction: column; gap: 8px; }
         #inspector-panel .remediation-col { display: flex; flex-direction: column; gap: 4px; }
         #inspector-panel .remediation-line { font-size: 15px; color: #F7F7F7; }
         #inspector-panel .copy-cmd { font-family: 'IBM Plex Mono', monospace; background: #21252E; padding: 8px 12px; font-size: 12px; border-radius: 4px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
@@ -1242,16 +1350,21 @@ function getWebviewContent(webview) {
 
         /* AI Analysis Section Styles - WCAG 2.1 AA Compliant */
         .ai-section {
-          background: linear-gradient(135deg, #1a1a1a 0%, #252526 100%);
-          border: 2px solid #F19E21;
-          border-radius: 8px;
-          padding: 20px;
+          background: #1A1A1A;
+          border: 1px solid rgba(247,247,247,0.2);
+          border-radius: 5px;
+          padding: 0;
           margin: 20px 0;
-          font-family: 'IBM Plex Mono', monospace;
+          font-family: 'IBM Plex Sans', 'IBM Plex Mono', sans-serif;
+          overflow: hidden;
+        }
+        .ai-section-inner {
+          padding: 16px 20px 20px 20px;
         }
         .ai-pending {
           display: flex;
-          align-items: center;
+          flex-direction: column;
+          align-items: flex-start;
           gap: 12px;
           font-size: 14px;
           color: #C9C9C9;
@@ -1268,30 +1381,206 @@ function getWebviewContent(webview) {
           to { transform: rotate(360deg); }
         }
         .ai-section:focus-within {
-          border-color: #0678CF;
-          box-shadow: 0 0 0 2px rgba(6, 120, 207, 0.3);
+          border-color: rgba(247,247,247,0.2);
         }
         .ai-header {
           display: flex;
-          justify-content: space-between;
           align-items: center;
-          margin-bottom: 16px;
+          margin-bottom: 10px;
           padding-bottom: 12px;
           border-bottom: 1px solid rgba(247,247,247,0.2);
+          gap: 8px;
+        }
+        .ai-subheader {
+          display: block;
+          width: 100%;
+          margin: 0 0 14px 0;
+          padding: 0 2px 2px 2px;
+        }
+        .ai-body {
+          display: block;
+          width: 100%;
+          clear: both;
+        }
+        .ai-ended {
+          border-color: #666;
+          background: rgba(102, 102, 102, 0.12);
         }
         .ai-summary {
-          font-size: 13px;
+          font-size: 14px;
           color: #C9C9C9;
           margin: 8px 0 12px 0;
-          line-height: 1.4;
+          line-height: 1.5;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .ai-title {
           font-size: 18px;
-          font-weight: bold;
-          color: #F19E21;
+          font-weight: 600;
+          color: #F7F7F7;
           display: flex;
           align-items: center;
           gap: 8px;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .ai-subtitle {
+          font-size: 15px;
+          font-weight: 600;
+          color: #BBBBBB;
+          margin: 16px 0 6px 0;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .ai-description {
+          font-size: 14px;
+          color: #C9C9C9;
+          line-height: 1.5;
+          margin: 4px 0 0 0;
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        /* AI Banner - very first item inside ai-section */
+        .ai-banner {
+          background: #1A1A1A;
+          border-bottom: 1px solid rgba(247,247,247,0.2);
+          border-radius: 5px 5px 0 0;
+          padding: 12px 16px;
+        }
+        .ai-banner-text {
+          color: #F7F7F7;
+          font-size: 13px;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
+          line-height: 1.4;
+        }
+        .ai-banner-meta {
+          color: #BBBBBB;
+          font-size: 11px;
+          font-family: 'IBM Plex Sans', sans-serif;
+          margin-top: 3px;
+          line-height: 1.3;
+        }
+        /* Severity tags */
+        .sev-tag {
+          display: inline-block;
+          padding: 3px 12px;
+          border-radius: 30px;
+          font-size: 13px;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
+          line-height: 1.4;
+          vertical-align: middle;
+        }
+        .sev-low { background: #1a3a7a; color: #ffffff; }
+        .sev-moderate { background: #E07B00; color: #000000; }
+        .sev-high { background: #C84800; color: #ffffff; }
+        .sev-critical { background: #B40E0E; color: #ffffff; }
+        .sev-unknown { background: #555555; color: #ffffff; }
+        /* Vulnerability stacked list in clustered severity */
+        .vuln-list-container {
+          border-radius: 5px;
+          overflow: hidden;
+          border: 1px solid rgba(247,247,247,0.2);
+          margin-top: 10px;
+        }
+        .vuln-list-item {
+          background: #1A1A1A;
+          border-top: 1px solid rgba(247,247,247,0.2);
+          padding: 10px 14px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          cursor: pointer;
+          transition: background 0.15s ease;
+          text-decoration: none;
+          overflow: hidden;
+          min-height: 0;
+        }
+        .vuln-list-item:first-child {
+          border-top: none;
+        }
+        .vuln-list-item:hover,
+        .vuln-list-item:focus {
+          background: rgba(247,247,247,0.06);
+          outline: none;
+        }
+        .vuln-list-item:focus {
+          outline: none;
+        }
+        .vuln-list-name {
+          font-size: 16px;
+          font-weight: 700;
+          color: #CCCCCC;
+          font-family: 'IBM Plex Sans', sans-serif;
+          flex: 1;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .vuln-list-item .sev-tag {
+          flex-shrink: 0;
+          white-space: nowrap;
+        }
+        /* Action checkbox items */
+        .action-check-item {
+          display: flex;
+          align-items: flex-start;
+          gap: 10px;
+          padding: 10px 0;
+          border-bottom: 1px solid rgba(247,247,247,0.1);
+          font-family: 'IBM Plex Sans', sans-serif;
+        }
+        .action-check-item:last-child {
+          border-bottom: none;
+        }
+        .action-checkbox {
+          width: 16px;
+          height: 16px;
+          min-width: 16px;
+          margin-top: 3px;
+          cursor: pointer;
+          appearance: none;
+          -webkit-appearance: none;
+          background: transparent;
+          border: 1.5px solid rgba(247,247,247,0.4);
+          border-radius: 3px;
+          position: relative;
+          flex-shrink: 0;
+        }
+        .action-checkbox:checked {
+          background: transparent;
+          border-color: rgba(247,247,247,0.7);
+        }
+        .action-checkbox:checked::after {
+          content: '';
+          position: absolute;
+          left: 3px;
+          top: 0px;
+          width: 5px;
+          height: 9px;
+          border: 2px solid #F7F7F7;
+          border-top: none;
+          border-left: none;
+          transform: rotate(45deg);
+        }
+        .action-checkbox:focus {
+          outline: none;
+        }
+        .action-check-label {
+          flex: 1;
+          font-size: 14px;
+          color: #E0E0E0;
+          line-height: 1.4;
+          cursor: pointer;
+        }
+        .action-check-label.checked {
+          text-decoration: line-through;
+          color: #888888;
+        }
+        .action-check-timestamp {
+          font-size: 11px;
+          color: #888888;
+          margin-top: 2px;
+          display: block;
         }
         .compliance-badge {
           background: rgba(6, 120, 207, 0.2);
@@ -1365,19 +1654,17 @@ function getWebviewContent(webview) {
           margin: 20px 0;
         }
         .explanation-section h3, .impact-section h3, .actions-section h3 {
-          color: #F7F7F7;
-          font-size: 16px;
+          color: #BBBBBB;
+          font-size: 15px;
           margin-bottom: 8px;
-          font-weight: bold;
+          font-weight: 600;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .human-explanation, .impact-description {
-          font-size: 15px;
+          font-size: 14px;
           line-height: 1.5;
-          color: #E0E0E0;
-          background: rgba(0,0,0,0.2);
-          padding: 12px;
-          border-radius: 4px;
-          border-left: 4px solid #F19E21;
+          color: #C9C9C9;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         
         /* Action List with Keyboard Navigation */
@@ -1618,6 +1905,17 @@ function getWebviewContent(webview) {
           margin-top: 16px;
           padding-top: 12px;
           border-top: 1px solid rgba(247,247,247,0.2);
+          display: flex;
+          flex-direction: row;
+          align-items: center;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .feedback-label {
+          font-size: 13px;
+          color: #BBBBBB;
+          font-family: 'IBM Plex Sans', sans-serif;
+          white-space: nowrap;
         }
         .feedback-buttons {
           display: flex;
@@ -1628,43 +1926,16 @@ function getWebviewContent(webview) {
           border: 1px solid #555;
           background: #21252E;
           color: #F7F7F7;
-          padding: 6px 10px;
+          padding: 6px 14px;
           border-radius: 4px;
           cursor: pointer;
           font-size: 12px;
+          font-family: 'IBM Plex Sans', sans-serif;
         }
         .feedback-btn:hover {
           border-color: #0678CF;
         }
 
-        /* Onboarding Banner */
-        #goose-onboarding {
-          position: absolute;
-          top: 20px;
-          right: 20px;
-          z-index: 5;
-          background: rgba(37,37,38,0.95);
-          border: 1px solid rgba(247,247,247,0.2);
-          padding: 14px 16px;
-          border-radius: 8px;
-          max-width: 280px;
-          font-size: 12px;
-          line-height: 1.4;
-          box-shadow: 0 6px 20px rgba(0,0,0,0.3);
-        }
-        #goose-onboarding.hidden {
-          display: none;
-        }
-        #goose-onboarding button {
-          margin-top: 8px;
-          background: #0678CF;
-          color: #F7F7F7;
-          border: none;
-          padding: 6px 10px;
-          border-radius: 4px;
-          cursor: pointer;
-          font-size: 12px;
-        }
         ${accessibility_1.ACCESSIBILITY_CSS}
 
         /* High Contrast Mode Support */
@@ -1690,11 +1961,6 @@ function getWebviewContent(webview) {
           </div>
         </div>
         <div id="metadata-panel"></div>
-        <div id="goose-onboarding" class="hidden">
-          <div><strong>Goose Tips</strong></div>
-          <div style="margin-top:6px;">Click a vulnerable node to get AI context. Use “Apply Fix” to preview changes safely.</div>
-          <button id="dismiss-onboarding">Got it</button>
-        </div>
         <div id="inspector-panel">
           <div class="inspector-header">
             <button class="back-btn" id="back-to-severity" type="button"><i class="bi bi-arrow-left"></i><span id="back-btn-label"></span></button>
@@ -1752,21 +2018,6 @@ function getWebviewContent(webview) {
         const vscode = window.__vscodeApi;
         ${accessibility_1.ACCESSIBILITY_JS}
         if (typeof setupAccessibleNavigation === 'function') setupAccessibleNavigation();
-        const onboardingKey = 'trident.goose.onboardingDismissed';
-        function setupOnboarding() {
-          const banner = document.getElementById('goose-onboarding');
-          const dismissBtn = document.getElementById('dismiss-onboarding');
-          if (!banner || !dismissBtn) return;
-          const dismissed = localStorage.getItem(onboardingKey);
-          if (!dismissed) {
-            banner.classList.remove('hidden');
-          }
-          dismissBtn.addEventListener('click', () => {
-            localStorage.setItem(onboardingKey, '1');
-            banner.classList.add('hidden');
-          });
-        }
-        setupOnboarding();
         const SEVERITY_STYLES = {
           critical: { bg: '#B40E0E', text: '#FFFFFF', icon: 'bi-exclamation-octagon-fill' },
           high: { bg: '#F16621', text: '#000000', icon: 'bi-exclamation-triangle' },
@@ -1792,6 +2043,21 @@ function getWebviewContent(webview) {
         let blastZoneGrpRef = null;
         let nodeGrpRef = null;
         let lastSeverityInspector = null;
+        let currentAiInsight = null;
+        let currentVulnId = null;
+        let currentAdvisoryMeta = null;
+        let currentVulnMeta = null;
+        let currentAiProvider = null;
+        let currentAdvisories = [];
+        let checkedActions = {};
+
+        function getProviderLabel(provider) {
+          if (provider === 'claude') return 'Claude';
+          if (provider === 'openai') return 'OpenAI';
+          if (provider === 'copilot') return 'GitHub Copilot';
+          if (provider === 'goose') return 'Legacy AI provider';
+          return 'AI provider';
+        }
 
         window.__renderVisualization = function(data) {
           try {
@@ -1812,8 +2078,8 @@ function getWebviewContent(webview) {
 
         window.addEventListener('message', event => {
           const msg = event.data;
-          if (msg.type === 'gooseInsight') handleGooseInsight(msg.vulnId, msg.data);
-          else if (msg.type === 'gooseInsightError') handleGooseInsightError(msg.vulnId, msg.error);
+          if (msg.type === 'aiInsight' || msg.type === 'gooseInsight') handleAiInsight(msg.vulnId, msg.data, msg.provider);
+          else if (msg.type === 'aiInsightError' || msg.type === 'gooseInsightError') handleAiInsightError(msg.vulnId, msg.error, msg.provider);
         });
 
         function showCopyFeedback(containerEl) {
@@ -2255,6 +2521,8 @@ function getWebviewContent(webview) {
           if (advisories.length === 0 && viaPackageNames.length === 0) {
             advisories = [{ title: 'Vulnerability', severity: d.severity, url: '#', source: '-', overview: 'See npm audit for details.', range: v.range }];
           }
+          currentAdvisories = advisories;
+          checkedActions = {};
           const depType = d.isDirect ? 'Direct dependency' : 'Transitive dependency';
           let html = '<div class="dep-type">' + depType + '</div><div class="package-name">' + d.name + '</div>';
 
@@ -2293,7 +2561,7 @@ function getWebviewContent(webview) {
               }
             });
             currentVulnId = primaryAdv.source || primaryAdv.url || d.id;
-            currentGooseInsight = { pending: true };
+            currentAiInsight = { pending: true };
             currentAdvisoryMeta = {
               source: primaryAdv.source || '',
               url: primaryAdv.url || '',
@@ -2304,7 +2572,45 @@ function getWebviewContent(webview) {
               environment: v.environment || 'unknown',
               fixType: (v.fixAvailable && v.fixAvailable.type) ? v.fixAvailable.type : 'none'
             };
+          } else {
+            // Relay/transitive package: via contains only package-name strings, no advisory objects.
+            // Still trigger AI analysis using the available package metadata.
+            vscode.postMessage({
+              command: 'vulnSelected',
+              vuln: {
+                id: d.id,
+                packageName: d.name,
+                version: v.range || v.version || '',
+                severity: (v.severity || d.severity || 'moderate').toLowerCase(),
+                cvss: null,
+                cweIds: [],
+                cweNames: [],
+                githubAdvisoryId: undefined,
+                githubSummary: viaPackageNames.length
+                  ? 'Transitively vulnerable via: ' + viaPackageNames.join(', ')
+                  : undefined,
+                githubUrl: undefined,
+                paths: v.paths || [],
+                usedInFiles: v.usedInFiles || [],
+                environment: v.environment || 'dev',
+                fixAvailable: v.fixAvailable || { type: 'none' },
+                codeSnippet: null,
+              }
+            });
+            currentVulnId = d.id;
+            currentAiInsight = { pending: true };
+            currentAdvisoryMeta = null;
+            currentVulnMeta = {
+              severity: (v.severity || d.severity || 'moderate').toLowerCase(),
+              environment: v.environment || 'unknown',
+              fixType: (v.fixAvailable && v.fixAvailable.type) ? v.fixAvailable.type : 'none'
+            };
           }
+          // AI section renders ABOVE all vulnerabilities
+          if (currentAiInsight && currentVulnId) {
+            html += renderAiSection();
+          }
+
           if (viaPackageNames.length > 0) {
             html += '<div style="margin-bottom:12px;font-size:14px;color:#BBBBBB;">Vulnerability from: ';
             html += viaPackageNames.map(pkg => '<span class="via-package-link" data-pkg="' + escapeHtml(pkg) + '" data-action="select-node">' + escapeHtml(pkg) + '</span>').join(', ');
@@ -2339,9 +2645,9 @@ function getWebviewContent(webview) {
               const versionInfo = adv.range || v.range || '-';
               const scoreDisplay = adv.cvss && adv.cvss.score ? adv.cvss.score + ' (' + adv.severity + ')' : adv.severity;
               html += '<div style="border:1px solid rgba(247,247,247,0.35);padding:12px;margin:8px 0;border-radius:4px;">';
-              html += '<div style="font-size:15px;color:#BBBBBB;">REFERENCE: <a href="' + (adv.url||'#') + '" style="color:#0678CF;">' + (adv.source||'') + '</a></div>';
-              html += '<div style="font-size:15px;color:#BBBBBB;">Vulnerability reported for package version: ' + escapeHtml(versionInfo) + '</div>';
-              if (count === 1) html += '<div class="vul-title">' + escapeHtml(adv.title||'') + '</div>';
+              html += '<div style="font-size:14px;color:#BBBBBB;margin-bottom:6px;">REFERENCE: <a href="' + (adv.url||'#') + '" style="color:#0678CF;">' + (adv.source||'') + '</a></div>';
+              html += '<div style="font-size:14px;color:#BBBBBB;margin-bottom:8px;">Vulnerability reported for package version: ' + escapeHtml(versionInfo) + '</div>';
+              if (count === 1) html += '<div class="vul-title" style="margin-bottom:8px;">' + escapeHtml(adv.title||'') + '</div>';
               html += '<div class="vul-summary">' + escapeHtml((adv.overview||adv.summary||'').substring(0, 200)) + '</div>';
               html += '<div class="severity-grid">';
               html += '<div class="severity-item"><div class="label">Severity</div><div class="value">' + scoreDisplay + '</div></div>';
@@ -2352,21 +2658,27 @@ function getWebviewContent(webview) {
               const upgradeTo = fix && typeof fix === 'object' && fix.version ? fix.version : (typeof fix === 'string' ? fix : fix === true ? 'latest' : null);
               const fixCmd = upgradeTo ? 'npm install ' + d.name + '@' + upgradeTo : '';
               const advUrl = adv.url || '#';
-              html += '<div class="remediation"><div class="remediation-col"><div class="remediation-line">Fix Available: ' + (fix ? 'Yes' : 'No') + '</div><div class="remediation-line">Upgrade To: ' + (upgradeTo || '-') + '</div></div>';
-              html += '<div class="remediation-col"><div class="remediation-line">Type: ' + (fix && fix.isSemVerMajor ? 'SemVer Major' : 'SemVer') + '</div><div class="remediation-line">Resolves: ' + (fix && fix.resolves ? fix.resolves.length + ' vulnerabilities' : '-') + '</div></div>';
-              if (fixCmd) {
-                html += '<div class="copy-cmd" data-action="copy-cmd" data-cmd="' + fixCmd.replace(/"/g, '&quot;') + '"><span>' + escapeHtml(fixCmd) + '</span><i class="bi bi-clipboard"></i></div>';
-              } else {
-                html += '<div class="copy-cmd"><a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="color:#0678CF;text-decoration:none;">See advisory</a><i class="bi bi-box-arrow-up-right"></i></div>';
+              if (upgradeTo) {
+                html += '<div class="remediation" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">';
+                html += '<span style="font-size:14px;color:#BBBBBB;white-space:nowrap;">Upgrade To: <strong style="color:#F7F7F7;">' + escapeHtml(upgradeTo) + '</strong></span>';
+                html += '<div class="copy-cmd" style="margin:0;width:fit-content;margin-left:auto;" data-action="copy-cmd" data-cmd="' + fixCmd.replace(/"/g, '&quot;') + '"><span>' + escapeHtml(fixCmd) + '</span><i class="bi bi-clipboard"></i></div>';
+                html += '</div>';
               }
-              html += '</div>';
               if (adv.cwe && adv.cwe.length) {
-                html += '<div style="margin-top:12px;"><div style="font-size:18px;">Weakness Classification (CWE)</div>';
+                html += '<div style="margin-top:12px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;">';
+                html += '<div>';
+                html += '<div style="font-size:18px;">Weakness Classification (CWE)</div>';
                 adv.cwe.forEach(cwe => {
                   const num = (cwe + '').replace(/^CWE-?/i, '');
                   const url = 'https://cwe.mitre.org/data/definitions/' + num + '.html';
                   html += '<div style="font-size:15px;color:#BBBBBB;margin:4px 0;"><a href="' + url + '" target="_blank" style="color:#0678CF;">' + cwe + '</a></div>';
                 });
+                html += '</div>';
+                html += '<a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;text-decoration:none;color:#6BB8FF;font-size:13px;padding:5px 10px;border:1px solid rgba(107,184,255,0.35);border-radius:4px;flex-shrink:0;">See advisory <i class="bi bi-box-arrow-up-right" style="font-size:11px;"></i></a>';
+                html += '</div>';
+              } else if (!upgradeTo) {
+                html += '<div style="margin-top:12px;display:flex;justify-content:flex-end;">';
+                html += '<a href="' + escapeHtml(advUrl) + '" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;text-decoration:none;color:#6BB8FF;font-size:13px;padding:5px 10px;border:1px solid rgba(107,184,255,0.35);border-radius:4px;">See advisory <i class="bi bi-box-arrow-up-right" style="font-size:11px;"></i></a>';
                 html += '</div>';
               }
               html += '</div>';
@@ -2374,12 +2686,6 @@ function getWebviewContent(webview) {
             if (count > 1) html += '</div></div>';
           });
           html += '</div>';
-          
-          // Render AI analysis section if available
-          if (currentGooseInsight && currentVulnId && (primaryAdv && 
-              (primaryAdv.source === currentVulnId || d.id === currentVulnId || d.name === currentVulnId))) {
-            html += renderGooseSection();
-          }
           
           document.getElementById('inspector-content').innerHTML = html;
           const backBtn = document.getElementById('back-to-severity');
@@ -2398,36 +2704,30 @@ function getWebviewContent(webview) {
           return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
         }
 
-        // Global variables to store Goose insights for rendering
-        let currentGooseInsight = null;
-        let currentVulnId = null;
-        let currentAdvisoryMeta = null;
-        let currentVulnMeta = null;
-
-        // Handle Goose AI insight received from backend
-        function handleGooseInsight(vulnId, insightData) {
-          currentGooseInsight = insightData;
+        function handleAiInsight(vulnId, insightData, provider) {
+          currentAiInsight = insightData;
           currentVulnId = vulnId;
+          currentAiProvider = provider || null;
           
-          // If inspector is currently showing this vulnerability, update it
           const currentContent = document.getElementById('inspector-content').innerHTML;
           if (currentContent && currentContent.length > 0) {
-            renderGooseSection();
+            renderAiSection();
           }
-          
-          // Announce to screen readers
-          announceToScreenReader('AI security analysis completed for ' + vulnId);
+          if (insightData && insightData.canceled) {
+            announceToScreenReader('AI model call ended for ' + vulnId);
+          } else {
+            announceToScreenReader('AI security analysis completed for ' + vulnId);
+          }
         }
 
-        // Handle Goose AI insight error
-        function handleGooseInsightError(vulnId, error) {
-          currentGooseInsight = { error: error || 'AI analysis failed' };
+        function handleAiInsightError(vulnId, error, provider) {
+          currentAiInsight = { error: error || 'AI analysis failed' };
           currentVulnId = vulnId;
+          currentAiProvider = provider || null;
           
-          // If inspector is currently showing this vulnerability, update it
           const currentContent = document.getElementById('inspector-content').innerHTML;
           if (currentContent && currentContent.length > 0) {
-            renderGooseSection();
+            renderAiSection();
           }
         }
 
@@ -2442,47 +2742,138 @@ function getWebviewContent(webview) {
           }
         }
 
-        // Render the Goose AI analysis section
-        function renderGooseSection() {
-          if (!currentGooseInsight) return '';
+        const SHIELD_SPARK_ICON = '<svg width="20" height="20" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="flex-shrink:0;">' +
+          '<path d="M8 1L2.5 3.5V8C2.5 11.5 5 13.8 8 15C11 13.8 13.5 11.5 13.5 8V3.5L8 1Z" fill="#F7F7F7"/>' +
+          '<path d="M9.5 4.5L6.5 9H9L7 13.5L11.5 7.5H8.8L9.5 4.5Z" fill="#1A1A1A"/>' +
+          '</svg>';
+
+        function buildAiSectionHtml(options) {
+          const summaryMeta = options.summaryMeta || '';
+          const bodyHtml = options.bodyHtml || '';
+          const bannerHtml = options.bannerHtml || '';
+          const kindClass = options.kind ? ' ai-' + options.kind : '';
+          const ariaLabel = options.ariaLabel || 'AI Security Analysis';
+          const sectionRole = options.role || 'region';
+          const ariaLive = options.ariaLive ? ' aria-live="' + escapeHtml(options.ariaLive) + '"' : '';
+
+          return '<section class="ai-section' + kindClass + '" role="' + escapeHtml(sectionRole) + '" aria-label="' + escapeHtml(ariaLabel) + '"' + ariaLive + '>' +
+            (bannerHtml ? bannerHtml : '') +
+            '<div class="ai-section-inner">' +
+            '<div class="ai-header">' +
+            '<div class="ai-title">' + SHIELD_SPARK_ICON + ' AI Security Analysis</div>' +
+            '</div>' +
+            (summaryMeta ? '<div class="ai-subheader">' + summaryMeta + '</div>' : '') +
+            '<div class="ai-body">' + bodyHtml + '</div>' +
+            '</div>' +
+            '</section>';
+        }
+
+        function getSeverityTagClass(severity) {
+          const s = (severity || '').toLowerCase();
+          if (s === 'critical') return 'sev-critical';
+          if (s === 'high') return 'sev-high';
+          if (s === 'moderate' || s === 'medium') return 'sev-moderate';
+          if (s === 'low') return 'sev-low';
+          return 'sev-unknown';
+        }
+
+        function getSeverityLabel(severity) {
+          const s = (severity || '').toLowerCase();
+          if (s === 'moderate') return 'Moderate';
+          if (s === 'critical') return 'Critical';
+          if (s === 'high') return 'High';
+          if (s === 'low') return 'Low';
+          return severity ? severity.charAt(0).toUpperCase() + severity.slice(1) : 'Unknown';
+        }
+
+        function renderAiSection() {
+          if (!currentAiInsight) return '';
           
-          const insight = currentGooseInsight;
+          const insight = currentAiInsight;
           if (insight.pending) {
             const statusText = insight.status || 'Generating AI analysis…';
-            return '<div class="ai-section" role="status" aria-live="polite">' +
-              '<div class="ai-header"><div class="ai-title"><i class="bi bi-robot"></i> AI Security Analysis</div></div>' +
-              '<div class="ai-pending"><span class="ai-spinner" aria-hidden="true"></span><span>' + escapeHtml(statusText) + '</span></div>' +
-              '<div style="margin-top:12px;"><button class="copy-after-btn" data-action="goose-cancel" aria-label="Cancel AI analysis">' +
-              '<i class="bi bi-x-circle"></i> Cancel</button></div>' +
+            const providerLabel = getProviderLabel(currentAiProvider);
+            const bannerHtml = '<div class="ai-banner">' +
+              '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
               '</div>';
+            const bodyHtml = '<div class="ai-pending"><span class="ai-spinner" aria-hidden="true"></span><span>' + escapeHtml(statusText) + '</span></div>' +
+              '<div style="margin-top:12px;"><button class="copy-after-btn" data-action="ai-cancel" aria-label="Cancel AI analysis">' +
+              '<i class="bi bi-x-circle"></i> Cancel</button></div>';
+            const pendingHtml = buildAiSectionHtml({
+              kind: 'pending',
+              expanded: true,
+              role: 'status',
+              ariaLive: 'polite',
+              ariaLabel: 'AI Security Analysis in progress',
+              bannerHtml: bannerHtml,
+              summaryMeta: '<div class="provider-chip">' + escapeHtml(providerLabel) + '</div>',
+              bodyHtml: bodyHtml
+            });
+            insertOrReplaceAiSection(pendingHtml);
+            return pendingHtml;
+          }
+
+          if (insight.canceled) {
+            const bannerHtml = '<div class="ai-banner">' +
+              '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
+              '</div>';
+            const canceledHtml = buildAiSectionHtml({
+              kind: 'ended',
+              expanded: true,
+              role: 'status',
+              ariaLive: 'polite',
+              ariaLabel: 'AI Security Analysis ended',
+              bannerHtml: bannerHtml,
+              summaryMeta: '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>',
+              bodyHtml: '<div class="ai-content">AI model call ended.</div>' +
+                '<div class="ai-content" style="margin-top:8px;">You can run this analysis again if you want a fresh result.</div>' +
+                '<div style="margin-top:12px;"><button class="copy-after-btn" data-action="ai-retry" aria-label="Analyze">' +
+                '<i class="bi bi-arrow-clockwise"></i> Analyze</button></div>'
+            });
+            insertOrReplaceAiSection(canceledHtml);
+            return canceledHtml;
           }
           
           // Handle error state
           if (insight.error) {
             const isNoApiKey = insight.error === 'NO_API_KEY';
             if (isNoApiKey) {
-              const noKeyHtml = '<div class="ai-section ai-error" role="alert" aria-label="API Key Required">' +
-                '<div class="ai-header"><div class="ai-title"><i class="bi bi-robot"></i> AI Security Analysis</div></div>' +
-                '<div class="ai-content">To generate AI Insights add an API key</div>' +
-                '<button class="copy-after-btn add-api-key-btn" data-action="open-api-key-tab" style="margin-top:12px;">Add API Key</button></div>';
+              const noKeyHtml = buildAiSectionHtml({
+                kind: 'error',
+                expanded: true,
+                role: 'alert',
+                ariaLabel: 'API Key Required',
+                summaryMeta: '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>',
+                bodyHtml: '<div class="ai-content">To generate AI insights, configure the selected provider in settings.</div>' +
+                  '<button class="copy-after-btn add-api-key-btn" data-action="open-api-key-tab" style="margin-top:12px;">Configure AI provider</button>',
+              });
               insertOrReplaceAiSection(noKeyHtml);
               return noKeyHtml;
             }
-            const isMissingGoose = (insight.error || '').toLowerCase().includes('goose cli not found');
-            if (isMissingGoose) {
-              const warningHtml = '<div class="ai-section ai-warning" role="alert" aria-label="Goose Setup Required">' +
-                '<div class="ai-header"><i class="bi bi-exclamation-triangle"></i> Goose Setup Required</div>' +
-                '<div class="ai-content">Goose CLI not found.</div>' +
-                '<div class="ai-content" style="margin-top:8px;">' +
-                '<strong>Steps:</strong><br/>1) Install Goose CLI<br/>2) Ensure <code>goose --version</code> works in your terminal<br/>3) Set your OpenRouter API key and retry' +
-                '</div></div>';
+            const isMissingLegacyProvider = (insight.error || '').toLowerCase().includes('goose cli not found');
+            if (isMissingLegacyProvider) {
+              const warningHtml = buildAiSectionHtml({
+                kind: 'warning',
+                expanded: true,
+                role: 'alert',
+                ariaLabel: 'AI Provider Unavailable',
+                summaryMeta: '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>',
+                bodyHtml: '<div class="ai-content">The selected provider could not be started from this environment.</div>' +
+                  '<div class="ai-content" style="margin-top:8px;">' +
+                  '<strong>Try:</strong><br/>1) Open AI provider settings<br/>2) Select a supported provider<br/>3) Retry the analysis' +
+                  '</div>',
+              });
               insertOrReplaceAiSection(warningHtml);
               return warningHtml;
             }
-            const errorHtml = '<div class="ai-section ai-error" role="alert" aria-label="AI Analysis Error">' +
-              '<div class="ai-header"><div class="ai-title"><i class="bi bi-robot"></i> AI Analysis Unavailable</div></div>' +
-              '<div class="ai-content">' + escapeHtml(insight.error) + '</div>' +
-              '</div>';
+            const errorHtml = buildAiSectionHtml({
+              kind: 'error',
+              expanded: true,
+              role: 'alert',
+              ariaLabel: 'AI Analysis Unavailable',
+              summaryMeta: '<div class="provider-chip">' + escapeHtml(getProviderLabel(currentAiProvider)) + '</div>',
+              bodyHtml: '<div class="ai-content">' + escapeHtml(insight.error) + '</div>'
+            });
             insertOrReplaceAiSection(errorHtml);
             return errorHtml;
           }
@@ -2493,118 +2884,186 @@ function getWebviewContent(webview) {
           const metadata = insight.metadata || {};
           
           if (!analysis) return '';
-          
-          let html = '<div class="ai-section" role="region" aria-label="' + escapeHtml(accessibility.ariaLabel || 'AI Security Analysis') + '" tabindex="0">';
-          
-          // AI Header with transparency indicators
-          html += '<div class="ai-header">';
-          html += '<div class="ai-title"><i class="bi bi-robot"></i> AI Security Analysis</div>';
-          if (metadata.complianceLevel) {
-            html += '<div class="compliance-badge" title="' + escapeHtml(metadata.complianceLevel) + '">';
-            html += '<i class="bi bi-shield-check"></i> ' + escapeHtml(metadata.complianceLevel);
-            html += '</div>';
-          }
-          html += '</div>';
-          if (analysis.devFacingSummary) {
-            html += '<div class="ai-summary">' + escapeHtml(analysis.devFacingSummary) + '</div>';
-          }
-          
-          // Advisory sources and CVEs
-          if (currentAdvisoryMeta) {
-            html += renderAdvisoryMeta(currentAdvisoryMeta);
-          }
-          
-          // Priority Score with accessibility
-          if (analysis.priorityScore) {
-            const priorityClass = getPriorityClass(analysis.priorityScore);
-            const priorityPattern = accessibility.colorBlindFriendly?.priorityPattern || 'Priority level ' + analysis.priorityScore;
-            
-            html += '<div class="priority-section">';
-            html += '<div class="priority-badge ' + priorityClass + '" role="img" aria-label="' + escapeHtml(priorityPattern) + '">';
-            html += '<span class="priority-score">' + analysis.priorityScore + '</span>';
-            html += '<span class="priority-max">/5</span>';
-            html += '<div class="priority-pattern"></div>'; // CSS will add visual pattern
-            html += '</div>';
-            html += '</div>';
-            html += renderExplainability();
-          }
-          
-          // Human explanation prominently displayed
-          if (analysis.humanExplanation) {
-            html += '<div class="explanation-section">';
-            html += '<h3>What this means</h3>';
-            html += '<p class="human-explanation">' + escapeHtml(analysis.humanExplanation) + '</p>';
-            html += '</div>';
-          }
-          
-          // Recommended actions with keyboard navigation
-          if (analysis.recommendedActions && analysis.recommendedActions.length > 0) {
-            html += '<div class="actions-section">';
-            html += '<h3>Recommended actions</h3>';
-            html += '<ol class="action-list" role="list">';
-            analysis.recommendedActions.forEach((action, idx) => {
-              const actionId = 'action-' + idx;
-              html += '<li role="listitem">';
-              html += '<button class="action-item" type="button" tabindex="0" id="' + actionId + '" data-action="copy-action" data-action-text="' + escapeHtml(action) + '" aria-label="Copy recommended action">';
-              html += '<i class="bi bi-clipboard"></i>';
-              html += '<div class="action-text">' + escapeHtml(action) + '</div>';
-              html += '<span class="action-copy">Copy</span>';
-              html += '</button>';
-              html += '</li>';
-            });
-            html += '</ol>';
-            if (accessibility.keyboardHints && accessibility.keyboardHints.length > 0) {
-              html += '<div class="keyboard-hint" aria-label="Keyboard navigation">';
-              html += '<i class="bi bi-keyboard"></i> ' + escapeHtml(accessibility.keyboardHints[0] || 'Use Tab to navigate actions');
-              html += '</div>';
+
+          // Build banner - always shown as very first item
+          let bannerMetaLine = '';
+          if (metadata.analysisTimestamp) {
+            bannerMetaLine = 'Analysis completed: ' + formatTimestamp(metadata.analysisTimestamp);
+            if (metadata.processingTime) {
+              bannerMetaLine += ' \u2022 Processing time: ' + metadata.processingTime;
             }
-            html += '</div>';
+          }
+          const bannerHtml = '<div class="ai-banner">' +
+            '<div class="ai-banner-text">AI-suggested explanation and fix. Review before applying changes.</div>' +
+            (bannerMetaLine ? '<div class="ai-banner-meta">' + escapeHtml(bannerMetaLine) + '</div>' : '') +
+            '</div>';
+
+          let bodyHtml = '';
+
+          // --- What this means ---
+          if (analysis.humanExplanation) {
+            bodyHtml += '<div class="explanation-section">';
+            bodyHtml += '<div class="ai-subtitle">What this means</div>';
+            bodyHtml += '<p class="human-explanation">' + escapeHtml(analysis.humanExplanation) + '</p>';
+            bodyHtml += '</div>';
+          }
+
+          // --- Impact on your project ---
+          const impactText = analysis.impactOnProject || buildImpactParagraph(currentVulnMeta, currentAdvisories);
+          if (impactText) {
+            bodyHtml += '<div class="impact-section">';
+            bodyHtml += '<div class="ai-subtitle">Impact on your project</div>';
+            bodyHtml += '<p class="impact-description">' + escapeHtml(impactText) + '</p>';
+            bodyHtml += '</div>';
+          }
+
+          // --- Clustered Severity ---
+          if (analysis.priorityScore) {
+            const sevLabel = getPrioritySeverityLabel(analysis.priorityScore);
+            const tagClass = getSeverityTagClass(sevLabel);
+            const scoreDisplay = analysis.priorityScore + '/5';
+            const rationale = analysis.severityRationale || buildSeverityRationaleFallback(analysis.priorityScore, sevLabel, currentVulnMeta);
+
+            bodyHtml += '<div class="explanation-section">';
+            bodyHtml += '<div class="ai-subtitle" style="display:inline-flex;align-items:center;gap:8px;">Clustered Severity: <span class="sev-tag ' + tagClass + '" aria-label="Severity score ' + escapeHtml(scoreDisplay) + '">' + escapeHtml(scoreDisplay) + '</span></div>';
+            if (rationale) {
+              bodyHtml += '<p class="ai-description" style="margin:6px 0 10px 0;">' + escapeHtml(rationale) + '</p>';
+            }
+
+            // Vulnerability list
+            if (currentAdvisories && currentAdvisories.length > 0) {
+              bodyHtml += '<div class="vuln-list-container" role="list">';
+              currentAdvisories.forEach((adv, idx) => {
+                const advTitle = adv.title || 'Unknown Vulnerability';
+                const advSev = adv.severity || (currentVulnMeta ? currentVulnMeta.severity : 'unknown');
+                const advTagClass = getSeverityTagClass(advSev);
+                const advSevLabel = getSeverityLabel(advSev);
+                const vulnAnchorId = 'vuln-entry-' + idx;
+                bodyHtml += '<div class="vuln-list-item" role="listitem" tabindex="0" data-action="scroll-to-vuln" data-vuln-idx="' + idx + '" aria-label="' + escapeHtml(advTitle) + ', ' + escapeHtml(advSevLabel) + ' severity">';
+                bodyHtml += '<span class="vuln-list-name">' + escapeHtml(advTitle) + '</span>';
+                bodyHtml += '<span class="sev-tag ' + advTagClass + '">' + escapeHtml(advSevLabel) + ' Severity</span>';
+                bodyHtml += '</div>';
+              });
+              bodyHtml += '</div>';
+            }
+            bodyHtml += '</div>';
           }
 
           if (analysis.incomplete) {
-            html += '<div class="ai-content" style="margin-top:12px;color:#F19E21;">AI output incomplete. Showing available fields only.</div>';
-          }
-          
-          // Code fix section if available
-          if (analysis.codeFix && analysis.codeFix.filePath) {
-            html += renderCodeFixSection(analysis.codeFix);
+            bodyHtml += '<div class="ai-content" style="margin-top:12px;color:#F19E21;">AI output incomplete. Showing available fields only.</div>';
           }
 
-          // Recipe quality feedback
-          html += '<div class="feedback-section">';
-          html += '<div style="margin-bottom:6px;">Was this analysis helpful?</div>';
-          html += '<div class="feedback-buttons">';
-          html += '<button class="feedback-btn" data-action="goose-feedback" data-helpful="true">Helpful</button>';
-          html += '<button class="feedback-btn" data-action="goose-feedback" data-helpful="false">Not helpful</button>';
-          html += '</div>';
-          html += '</div>';
-          
-          // Metadata and timestamps
-          if (metadata.analysisTimestamp) {
-            html += '<div class="metadata-section">';
-            html += '<div class="analysis-meta">';
-            html += '<small>Analysis completed: ' + formatTimestamp(metadata.analysisTimestamp) + '</small>';
-            if (metadata.processingTime) {
-              html += ' <small>• Processing time: ' + escapeHtml(metadata.processingTime) + '</small>';
-            }
-            html += '</div>';
-            html += '<div class="ai-disclaimer">AI-suggested explanation and fix. Review before applying changes.</div>';
-            html += '</div>';
+          if (analysis.codeFix && analysis.codeFix.filePath) {
+            bodyHtml += renderCodeFixSection(analysis.codeFix);
           }
-          
-          html += '</div>';
-          
-          // Insert or update the AI section in the inspector
+
+          // --- Recommended Actions (checkboxes) ---
+          if (analysis.recommendedActions && analysis.recommendedActions.length > 0) {
+            bodyHtml += '<div class="actions-section">';
+            bodyHtml += '<div class="ai-subtitle">Recommended Actions</div>';
+            bodyHtml += '<div role="list">';
+            analysis.recommendedActions.forEach((action, idx) => {
+              const checkId = 'ai-action-chk-' + idx;
+              const isChecked = !!(checkedActions && checkedActions[idx]);
+              const ts = isChecked && checkedActions[idx] ? checkedActions[idx] : '';
+              bodyHtml += '<div class="action-check-item" role="listitem">';
+              bodyHtml += '<input type="checkbox" class="action-checkbox" id="' + checkId + '" data-action="toggle-action-check" data-action-idx="' + idx + '"' + (isChecked ? ' checked' : '') + ' aria-label="' + escapeHtml(action) + '">';
+              bodyHtml += '<div>';
+              bodyHtml += '<label class="action-check-label' + (isChecked ? ' checked' : '') + '" for="' + checkId + '">' + escapeHtml(action) + '</label>';
+              if (isChecked && ts) {
+                bodyHtml += '<span class="action-check-timestamp">Completed: ' + escapeHtml(ts) + '</span>';
+              }
+              bodyHtml += '</div>';
+              bodyHtml += '</div>';
+            });
+            bodyHtml += '</div>';
+            bodyHtml += '</div>';
+          }
+
+          // --- Feedback (horizontal) ---
+          bodyHtml += '<div class="feedback-section">';
+          bodyHtml += '<span class="feedback-label">Was this analysis helpful?</span>';
+          bodyHtml += '<div class="feedback-buttons">';
+          bodyHtml += '<button class="feedback-btn" data-action="ai-feedback" data-helpful="true">Helpful</button>';
+          bodyHtml += '<button class="feedback-btn" data-action="ai-feedback" data-helpful="false">Not helpful</button>';
+          bodyHtml += '</div>';
+          bodyHtml += '</div>';
+
+          // summaryMeta empty: provider chip and compliance badge both hidden per UI spec
+          const summaryMeta = '';
+
+          let existingExpanded = false;
           const inspectorContent = document.getElementById('inspector-content');
-          const existingAiSection = inspectorContent.querySelector('.ai-section');
-          
+          const existingAiSection = inspectorContent ? inspectorContent.querySelector('.ai-section') : null;
+          if (existingAiSection) {
+            existingExpanded = existingAiSection.getAttribute('data-expanded') !== 'false';
+          }
+
+          const html = buildAiSectionHtml({
+            kind: '',
+            expanded: existingExpanded,
+            ariaLabel: accessibility.ariaLabel || 'AI Security Analysis',
+            bannerHtml: bannerHtml,
+            summaryMeta: summaryMeta,
+            bodyHtml: bodyHtml,
+          });
+
           if (existingAiSection) {
             existingAiSection.outerHTML = html;
           } else {
             inspectorContent.innerHTML += html;
           }
-          
+
           return html;
+        }
+
+        function buildImpactText(vulnMeta) {
+          if (!vulnMeta) return '';
+          const parts = [];
+          if (vulnMeta.severity) parts.push('Severity: ' + vulnMeta.severity.charAt(0).toUpperCase() + vulnMeta.severity.slice(1));
+          if (vulnMeta.environment) parts.push('Environment: ' + vulnMeta.environment);
+          if (vulnMeta.fixType && vulnMeta.fixType !== 'none') parts.push('Fix available: ' + vulnMeta.fixType);
+          return parts.join(' \u2022 ');
+        }
+
+        function buildImpactParagraph(vulnMeta, advisories) {
+          if (!vulnMeta) return '';
+          const sev = (vulnMeta.severity || 'unknown').toLowerCase();
+          const sevCap = sev.charAt(0).toUpperCase() + sev.slice(1);
+          const env = vulnMeta.environment === 'dev' ? 'development' : (vulnMeta.environment === 'prod' ? 'production' : 'your project\\'s');
+          const count = Array.isArray(advisories) ? advisories.length : 0;
+          const vulnWord = count === 1 ? 'vulnerability' : 'vulnerabilities';
+          const hasFix = vulnMeta.fixType && vulnMeta.fixType !== 'none';
+          return sevCap + ' severity ' + (count > 0 ? count + ' ' + vulnWord + ' affect' : 'vulnerabilities affect') + ' this package in your ' + env + ' environment.' +
+            (hasFix ? ' A fix is available and should be applied promptly.' : ' No automatic fix is currently available — review the advisory for mitigations.');
+        }
+
+        function buildSeverityRationaleFallback(score, sevLabel, vulnMeta) {
+          if (!score) return '';
+          const label = (sevLabel || 'unknown');
+          const labelCap = label.charAt(0).toUpperCase() + label.slice(1);
+          const fixPart = vulnMeta && vulnMeta.fixType && vulnMeta.fixType !== 'none'
+            ? ' A fix is available, which reduces long-term risk if applied.'
+            : ' No fix is currently available, increasing the urgency of mitigation.';
+          return 'This package receives a ' + labelCap + ' priority rating (' + score + '/5) based on the severity of its known vulnerabilities, their exploitability, and overall exposure in this project.' + fixPart;
+        }
+
+        function getPrioritySeverityLabel(score) {
+          if (score >= 5) return 'critical';
+          if (score >= 4) return 'high';
+          if (score >= 3) return 'moderate';
+          if (score >= 2) return 'low';
+          return 'low';
+        }
+
+        function renderExplainabilityText() {
+          if (!currentVulnMeta) return '';
+          const parts = [];
+          if (currentVulnMeta.severity) parts.push('Severity: ' + currentVulnMeta.severity);
+          if (currentVulnMeta.environment) parts.push('Environment: ' + currentVulnMeta.environment);
+          if (currentVulnMeta.fixType) parts.push('Fix available: ' + currentVulnMeta.fixType);
+          if (!parts.length) return '';
+          return '<p class="ai-description" style="margin:6px 0 8px 0;">' + escapeHtml(parts.join(' \u2022 ')) + '</p>';
         }
 
         function renderCodeFixSection(codeFix) {
@@ -2726,6 +3185,8 @@ function getWebviewContent(webview) {
             devFacingSummary: asString(raw.devFacingSummary) || asString(raw.summary),
             priorityScore: priorityToScore(raw.priority),
             priorityLabel: asString(raw.priority),
+            impactOnProject: asString(raw.impactOnProject) || '',
+            severityRationale: asString(raw.severityRationale) || '',
             recommendedActions: asArray(raw.recommendedActions),
             codeFix: raw.codeFix && typeof raw.codeFix === 'object' ? raw.codeFix : undefined
           };
@@ -2734,14 +3195,14 @@ function getWebviewContent(webview) {
           return normalized;
         }
 
-        function cancelGooseAnalysis() {
+        function cancelAiAnalysis() {
           if (!currentVulnId) return;
-          vscode.postMessage({ command: 'gooseCancel', vulnId: currentVulnId });
+          vscode.postMessage({ command: 'aiCancel', vulnId: currentVulnId });
         }
 
         function applyCodeFix() {
-          if (!currentGooseInsight) return;
-          const analysis = currentGooseInsight.analysis || currentGooseInsight;
+          if (!currentAiInsight) return;
+          const analysis = currentAiInsight.analysis || currentAiInsight;
           if (!analysis?.codeFix) return;
           
           // Send message to VS Code extension to apply the fix
@@ -2753,8 +3214,8 @@ function getWebviewContent(webview) {
         }
 
         function copyCodeFixAfter() {
-          if (!currentGooseInsight) return;
-          const analysis = currentGooseInsight.analysis || currentGooseInsight;
+          if (!currentAiInsight) return;
+          const analysis = currentAiInsight.analysis || currentAiInsight;
           const after = analysis?.codeFix?.after;
           if (!after) return;
           navigator.clipboard.writeText(after);
@@ -2767,14 +3228,14 @@ function getWebviewContent(webview) {
           announceToScreenReader('Action copied to clipboard');
         }
 
-        function sendGooseFeedback(helpful) {
+        function sendAiFeedback(helpful) {
           if (!currentVulnId) return;
           let reason = '';
           if (!helpful) {
             reason = prompt('What was unhelpful? (optional)') || '';
           }
           vscode.postMessage({
-            command: 'gooseFeedback',
+            command: 'aiFeedback',
             vulnId: currentVulnId,
             helpful: !!helpful,
             reason: reason
@@ -2810,17 +3271,33 @@ function getWebviewContent(webview) {
               if (chevron) chevron.classList.toggle('open');
               break;
             }
+            case 'toggle-ai-section': {
+              event.preventDefault();
+              const aiSection = target.closest('.ai-section');
+              if (!aiSection) break;
+              const expanded = aiSection.getAttribute('data-expanded') !== 'false';
+              const nextExpanded = !expanded;
+              aiSection.setAttribute('data-expanded', nextExpanded ? 'true' : 'false');
+              target.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+              target.setAttribute('aria-label', nextExpanded ? 'Collapse AI analysis' : 'Expand AI analysis');
+              break;
+            }
             case 'copy-cmd': {
               const cmd = target.getAttribute('data-cmd');
               if (cmd) { navigator.clipboard.writeText(cmd); showCopyFeedback(target); }
               break;
             }
-            case 'goose-cancel': {
-              cancelGooseAnalysis();
+            case 'ai-cancel': {
+              cancelAiAnalysis();
+              break;
+            }
+            case 'ai-retry': {
+              event.preventDefault();
+              vscode.postMessage({ command: 'aiRetry' });
               break;
             }
             case 'open-api-key-tab': {
-              vscode.postMessage({ command: 'openApiKeySettings' });
+              vscode.postMessage({ command: 'configureAiProvider' });
               break;
             }
             case 'copy-action': {
@@ -2828,9 +3305,9 @@ function getWebviewContent(webview) {
               if (text) { copyAction(text); showCopyFeedback(target); }
               break;
             }
-            case 'goose-feedback': {
+            case 'ai-feedback': {
               const helpful = target.getAttribute('data-helpful') === 'true';
-              sendGooseFeedback(helpful);
+              sendAiFeedback(helpful);
               break;
             }
             case 'copy-after': {
@@ -2841,6 +3318,57 @@ function getWebviewContent(webview) {
             case 'apply-fix': {
               applyCodeFix();
               break;
+            }
+            case 'scroll-to-vuln': {
+              event.preventDefault();
+              const idx = parseInt(target.getAttribute('data-vuln-idx') || '0', 10);
+              const inspectorContent = document.getElementById('inspector-content');
+              if (!inspectorContent) break;
+              // Find all vulnerability entry blocks (border-styled divs) in the vul-section
+              const vulSection = inspectorContent.querySelector('.vul-section');
+              if (!vulSection) break;
+              const vulEntries = vulSection.querySelectorAll('div[style*="border:1px solid rgba(247,247,247,0.35)"]');
+              const entry = vulEntries[idx] || vulEntries[0];
+              if (entry) {
+                entry.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+              break;
+            }
+          }
+        });
+
+        // Checkbox state handler (change event, not click)
+        document.addEventListener('change', (event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (!target) return;
+          const action = target.getAttribute('data-action');
+          if (action !== 'toggle-action-check') return;
+          const idx = parseInt(target.getAttribute('data-action-idx') || '0', 10);
+          const checked = target.checked;
+          if (!checkedActions) checkedActions = {};
+          if (checked) {
+            checkedActions[idx] = new Date().toLocaleString();
+          } else {
+            delete checkedActions[idx];
+          }
+          // Update label and timestamp without full re-render
+          const item = target.closest('.action-check-item');
+          if (item) {
+            const label = item.querySelector('.action-check-label');
+            if (label) {
+              if (checked) { label.classList.add('checked'); } else { label.classList.remove('checked'); }
+            }
+            let tsEl = item.querySelector('.action-check-timestamp');
+            if (checked) {
+              if (!tsEl) {
+                tsEl = document.createElement('span');
+                tsEl.className = 'action-check-timestamp';
+                const labelContainer = item.querySelector('label')?.parentElement;
+                if (labelContainer) labelContainer.appendChild(tsEl);
+              }
+              tsEl.textContent = 'Completed: ' + checkedActions[idx];
+            } else {
+              if (tsEl) tsEl.remove();
             }
           }
         });

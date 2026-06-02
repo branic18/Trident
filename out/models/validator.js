@@ -25,6 +25,8 @@ class ModelInsightValidator {
             explanation: this.validateExplanation(obj.explanation),
             recommendedActions: this.validateRecommendedActions(obj.recommendedActions),
             codeFix: this.safeValidateCodeFix(obj.codeFix),
+            impactOnProject: this.safeValidateOptionalText(obj.impactOnProject, 1000),
+            severityRationale: this.safeValidateOptionalText(obj.severityRationale, 1000),
         };
         return this.filterSuspiciousContent(insight);
     }
@@ -32,6 +34,12 @@ class ModelInsightValidator {
         const filtered = { ...insight };
         filtered.explanation = this.filterText(filtered.explanation);
         filtered.recommendedActions = filtered.recommendedActions.map((a) => this.filterText(a));
+        if (filtered.impactOnProject) {
+            filtered.impactOnProject = this.filterText(filtered.impactOnProject);
+        }
+        if (filtered.severityRationale) {
+            filtered.severityRationale = this.filterText(filtered.severityRationale);
+        }
         if (filtered.codeFix) {
             filtered.codeFix = {
                 ...filtered.codeFix,
@@ -90,6 +98,16 @@ class ModelInsightValidator {
             description: this.validateCodeDescription(obj.description),
             warnings: this.validateWarnings(obj.warnings),
         };
+    }
+    safeValidateOptionalText(value, maxLen) {
+        if (value === undefined || value === null)
+            return undefined;
+        if (typeof value !== 'string')
+            return undefined;
+        const trimmed = value.trim();
+        if (trimmed.length === 0 || trimmed.length > maxLen)
+            return undefined;
+        return trimmed;
     }
     safeValidateCodeFix(codeFix) {
         if (!codeFix)

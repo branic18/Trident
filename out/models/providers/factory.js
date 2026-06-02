@@ -49,9 +49,15 @@ const openai_1 = require("./openai");
 const sharedProviderLimiter = new concurrency_1.ConcurrencyLimiter(2);
 const providerAnalysisCache = new Map();
 const providerAnalysisCacheTtlMs = 5 * 60 * 1000;
+const PROVIDER_SCHEMA_VERSION = 'v3-impact-severity';
 const providerAnalysisCacheMaxEntries = 128;
 function providerLabel(type) {
-    return { claude: 'Claude', openai: 'OpenAI', copilot: 'Copilot', goose: 'Goose' }[type];
+    return {
+        claude: 'Claude',
+        openai: 'OpenAI',
+        copilot: 'Copilot',
+        goose: 'Goose (disabled)',
+    }[type];
 }
 function safeStringify(value) {
     try {
@@ -102,6 +108,9 @@ function createProvider(type, extensionContext) {
         case 'copilot':
             return new copilot_1.CopilotProvider();
         case 'goose':
+            // Goose stays wired for internal/legacy use only.
+            // When re-enabling it, revisit the cache key (recipePath/dataMode are not included yet)
+            // and the Goose config validation path (OpenRouter credentials are not validated here).
             return new goose_1.GooseProvider(extensionContext);
         default: {
             const _exhaustive = type;
@@ -142,11 +151,14 @@ async function analyzeWithProvider(provider, context, signal) {
     const maxConcurrency = vscode.workspace
         .getConfiguration('trident.goose')
         .get('maxConcurrency', 2);
+    // This limiter still reads Goose's concurrency setting because it was shared with the legacy
+    // workflow. If Goose comes back, verify this does not unintentionally govern the Copilot/
+    // Claude path more tightly than desired.
     sharedProviderLimiter.setMaxConcurrency(maxConcurrency);
     try {
         const cacheKey = getProviderCacheKey(provider, context);
         const cached = providerAnalysisCache.get(cacheKey);
-        if (cached && cached.expiresAt > Date.now()) {
+        if (cached && cached.expiresAt > Date.now() && cached.schemaVersion === PROVIDER_SCHEMA_VERSION) {
             return cached.insight;
         }
         const raw = await sharedProviderLimiter.run(() => provider.analyze(context, signal));
@@ -156,6 +168,7 @@ async function analyzeWithProvider(provider, context, signal) {
         providerAnalysisCache.set(cacheKey, {
             expiresAt: Date.now() + providerAnalysisCacheTtlMs,
             insight: validated,
+            schemaVersion: PROVIDER_SCHEMA_VERSION,
         });
         pruneProviderAnalysisCache();
         return validated;

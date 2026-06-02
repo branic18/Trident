@@ -55,6 +55,14 @@ function buildPrompt(context) {
     const fixVersion = context.fixAvailable?.version ?? 'unknown';
     const fixText = `${context.fixAvailable?.type ?? 'none'} (${fixName}@${fixVersion})`;
     const usedInFiles = context.usedInFiles?.length ? context.usedInFiles.join(', ') : 'none';
+    const dependencyDepth = context.dependencyDepth ?? 'unknown';
+    const directDependency = context.isDirectDependency === true ? 'yes' : context.isDirectDependency === false ? 'no' : 'unknown';
+    const exploitSignal = context.publicExploitSignal?.hasPublicPoC
+        ? `detected (${context.publicExploitSignal.evidence.join('; ')})`
+        : 'not detected';
+    const securityBoundary = context.securityBoundary
+        ? `${context.securityBoundary.kind}${context.securityBoundary.evidence ? ` (${context.securityBoundary.evidence})` : ''}`
+        : 'unknown';
     const codeSnippetText = context.codeSnippet?.before
         ? `Code snippet:\n${context.codeSnippet.before}`
         : '';
@@ -68,12 +76,18 @@ function buildPrompt(context) {
         `Advisory: ${advisorySummary}`,
         `Fix available: ${fixText}`,
         `Used in files: ${usedInFiles}`,
+        `Dependency depth: ${dependencyDepth}`,
+        `Direct dependency: ${directDependency}`,
+        `Public exploit / PoC signal: ${exploitSignal}`,
+        `Security boundary: ${securityBoundary}`,
         codeSnippetText ? codeSnippetText : '',
         '',
         'Respond with a JSON object only - no markdown, no surrounding text:',
         '{',
         '  "priority": "high" | "medium" | "low",',
         '  "explanation": "2-3 plain-language sentences about this specific vulnerability",',
+        '  "impactOnProject": "1-2 sentence paragraph describing how this vulnerability concretely affects the project, considering all vulnerabilities in the package, their combined risk, and how the code uses it",',
+        '  "severityRationale": "1-2 sentence paragraph explaining why this package is rated at the given priority level, referencing exploitability, exposure, and fix availability",',
         '  "recommendedActions": ["step 1", "step 2", "..."],',
         '  "codeFix": { "filePath": "...", "before": "...", "after": "...", "description": "...", "warnings": [] }',
         '}',
@@ -123,6 +137,19 @@ function extractAnthropicText(body) {
     }
     return parts.join('');
 }
+function extractProbeText(body) {
+    const text = extractAnthropicText(body);
+    if (text.trim())
+        return text;
+    if (!body || typeof body !== 'object')
+        return '';
+    const obj = body;
+    if (typeof obj.output_text === 'string')
+        return obj.output_text;
+    if (typeof obj.text === 'string')
+        return obj.text;
+    return '';
+}
 class ClaudeProvider {
     secrets;
     type = 'claude';
@@ -133,6 +160,37 @@ class ClaudeProvider {
         const key = await this.secrets.get(CLAUDE_API_KEY_SECRET);
         if (!key || !key.trim()) {
             throw new Error('Claude API key not configured');
+        }
+    }
+    async probeConnection() {
+        const apiKey = await this.secrets.get(CLAUDE_API_KEY_SECRET);
+        if (!apiKey || !apiKey.trim()) {
+            throw new Error('Claude API key not configured');
+        }
+        const model = getClaudeModelFromSettings();
+        const res = await (0, http_1.httpPostJson)({
+            url: CLAUDE_API_URL,
+            headers: {
+                'x-api-key': apiKey,
+                'anthropic-version': '2023-06-01',
+                'content-type': 'application/json',
+            },
+            body: {
+                model,
+                max_tokens: 32,
+                temperature: 0,
+                messages: [
+                    { role: 'user', content: 'Reply with exactly the word OK.' },
+                ],
+            },
+        });
+        if (!res.ok) {
+            throw new Error(res.bodyText);
+        }
+        const bodyJson = JSON.parse(res.bodyText);
+        const text = extractProbeText(bodyJson);
+        if (!text || !/ok/i.test(text)) {
+            throw new Error('Claude probe did not return an expected response');
         }
     }
     async analyze(context, signal) {
@@ -153,7 +211,7 @@ class ClaudeProvider {
             },
             body: {
                 model,
-                max_tokens: 900,
+                max_tokens: 1600,
                 temperature: 0.2,
                 messages: [{ role: 'user', content: prompt }],
             },

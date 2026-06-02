@@ -57,6 +57,8 @@ function buildPrompt(context: VulnContext): string {
     '{',
     '  "priority": "high" | "medium" | "low",',
     '  "explanation": "2-3 plain-language sentences about this specific vulnerability",',
+    '  "impactOnProject": "1-2 sentence paragraph describing how this vulnerability concretely affects the project, considering all vulnerabilities in the package, their combined risk, and how the code uses it",',
+    '  "severityRationale": "1-2 sentence paragraph explaining why this package is rated at the given priority level, referencing exploitability, exposure, and fix availability",',
     '  "recommendedActions": ["step 1", "step 2", "..."],',
     '  "codeFix": { "filePath": "...", "before": "...", "after": "...", "description": "...", "warnings": [] }',
     '}',
@@ -183,7 +185,7 @@ export class ClaudeProvider implements AIProvider {
       },
       body: {
         model,
-        max_tokens: 900,
+        max_tokens: 1600,
         temperature: 0.2,
         messages: [{ role: 'user', content: prompt }],
       },

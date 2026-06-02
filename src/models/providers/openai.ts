@@ -97,6 +97,8 @@ function buildPrompt(context: VulnContext): string {
     `{\n` +
     `  "priority": "high" | "medium" | "low",\n` +
     `  "explanation": "2-3 plain-language sentences about this specific vulnerability",\n` +
+    `  "impactOnProject": "1-2 sentence paragraph describing how this vulnerability concretely affects the project, considering all vulnerabilities in the package, their combined risk, and how the code uses it",\n` +
+    `  "severityRationale": "1-2 sentence paragraph explaining why this package is rated at the given priority level, referencing exploitability, exposure, and fix availability",\n` +
     `  "recommendedActions": ["step 1", "step 2", ...],\n` +
     `  "codeFix": { "filePath": "...", "before": "...", "after": "...", "description": "...", "warnings": [] }\n` +
     `}\n` +
@@ -268,10 +270,12 @@ export class OpenAIProvider implements AIProvider {
             schema: {
               type: 'object',
               additionalProperties: false,
-              required: ['priority', 'explanation', 'recommendedActions', 'codeFix'],
+              required: ['priority', 'explanation', 'impactOnProject', 'severityRationale', 'recommendedActions', 'codeFix'],
               properties: {
                 priority: { type: 'string', enum: ['high', 'medium', 'low'] },
                 explanation: { type: 'string' },
+                impactOnProject: { type: 'string' },
+                severityRationale: { type: 'string' },
                 recommendedActions: {
                   type: 'array',
                   items: { type: 'string' },

@@ -41,6 +41,12 @@ const child_process_1 = require("child_process");
 const security_1 = require("../../goose/security");
 const validator_1 = require("../../goose/validator");
 const OPENROUTER_API_KEY_SECRET = 'trident.openrouter.apiKey';
+// TODO(re-enable-goose): This provider is intentionally kept out of the user-facing AI
+// selector for now. Before exposing it again, fix these known issues:
+// - include recipePath/dataMode in the cache key so stale results do not leak across recipe changes
+// - validate OpenRouter credentials during config validation instead of only at analysis time
+// - revisit the provider picker UX so Goose does not appear "available" without the full setup
+// - re-check the shared provider limiter; it currently piggybacks on Goose's concurrency setting
 function getWorkspaceRoot() {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
 }

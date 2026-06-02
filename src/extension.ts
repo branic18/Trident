@@ -1440,6 +1440,10 @@ function getWebviewContent(webview: vscode.Webview): string {
         #inspector-panel .remediation { background: #1A1A1A; border: 1px solid rgba(247,247,247,0.2); padding: 12px; margin: 12px 0; border-radius: 4px; display: flex; flex-direction: column; gap: 8px; }
         #inspector-panel .remediation-col { display: flex; flex-direction: column; gap: 4px; }
         #inspector-panel .remediation-line { font-size: 15px; color: #F7F7F7; }
+        #inspector-panel .remediation--cols { flex-direction: row; align-items: center; gap: 16px; flex-wrap: nowrap; overflow: hidden; }
+        #inspector-panel .remediation--cols .remediation-col { flex: 0 0 auto; width: fit-content; white-space: nowrap; }
+        #inspector-panel .remediation--cols .remediation-cmd-col { flex: 1; display: flex; align-items: center; justify-content: flex-end; }
+        #inspector-panel .remediation--cols .copy-cmd { margin: 0; width: fit-content; white-space: nowrap; }
         #inspector-panel .copy-cmd { font-family: 'IBM Plex Mono', monospace; background: #21252E; padding: 8px 12px; font-size: 12px; border-radius: 4px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
         #inspector-panel .copy-cmd.view-details-cmd { font-family: 'IBM Plex Sans', sans-serif; }
         #inspector-panel .copy-cmd a { color: #0678CF; text-decoration: none; }
@@ -2383,13 +2387,16 @@ function getWebviewContent(webview: vscode.Webview): string {
             html += '<span class="package-name severity-pkg-name" style="margin-bottom:0;">' + escapeHtml(p.name) + '</span>';
             html += '<span class="view-details-link" data-action="view-package-details" data-pkg="' + escapeHtml(p.name) + '" data-severity="' + severity + '">View details</span>';
             html += '</div>';
-            html += '<div class="remediation"><div class="remediation-col"><div class="remediation-line">Dependencies: ' + depCount + '</div><div class="remediation-line">Upgrade To: ' + (upgradeTo || '-') + '</div></div>';
+            html += '<div class="remediation remediation--cols">';
+            html += '<div class="remediation-col"><div class="remediation-line">Dependencies: ' + depCount + '</div><div class="remediation-line">Upgrade To: ' + (upgradeTo || '-') + '</div></div>';
             html += '<div class="remediation-col"><div class="remediation-line">Type: ' + (fix && fix.isSemVerMajor ? 'SemVer Major' : 'SemVer') + '</div><div class="remediation-line">Resolves: ' + (fix && fix.resolves ? fix.resolves.length + ' vulnerabilities' : '-') + '</div></div>';
+            html += '<div class="remediation-cmd-col">';
             if (fixCmd) {
               html += '<div class="copy-cmd" data-action="copy-cmd" data-cmd="' + fixCmd.replace(/"/g, '&quot;') + '"><span>' + escapeHtml(fixCmd) + '</span><i class="bi bi-clipboard"></i></div>';
             } else {
               html += '<div class="copy-cmd view-details-cmd" data-action="view-package-details" data-pkg="' + escapeHtml(p.name) + '" data-severity="' + severity + '"><span>See advisory</span><i class="bi bi-box-arrow-up-right"></i></div>';
             }
+            html += '</div>';
             html += '</div></div>';
           });
           html += '</div>';

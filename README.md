@@ -9,7 +9,7 @@ Trident is a Node.js vulnerability package scanner that helps you automatically 
 
 ## Setup
 
-1. Have a Node.js codebase ready. JUDGES ONLY DOWNLOAD TEST CODE HERE [TestCode](https://drive.google.com/file/d/1gD05X24k9gvPGgw2YlcQvPWtM7afBKij/view?usp=sharing) (Optional)
+1. Have a Node.js codebase ready
 2. Install the extension
 3. Expand 'Vulnerable Packages' view 
 4. Run "Run Scanner"
